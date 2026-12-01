@@ -102,7 +102,7 @@ BAR_MIN = 5              # the graded bar size
 Z_WINDOW = 20            # bars for the rolling mean/std
 Z_THRESH = 2.0           # extreme threshold
 REGIME_WINDOW_BARS = 12  # 09:30-10:30 on 5-min bars
-BUILD_TAG = "2026-12-01-pattern-lifecycle-v28"
+BUILD_TAG = "2026-12-01-pattern-audit-v29"
 MODEL_VERSION = "v6-ci-gate-1"   # bump when the model/features/gate change
 
 # ---------------------------------------------------------------- build tag
@@ -2409,155 +2409,128 @@ def _classical_pattern_scan(x: pd.DataFrame, lookback: int = 42, step: int = 4):
 # All outcomes are evaluated after the event's detection timestamp. The
 # detector uses only completed candles; evaluation never rewrites detection.
 PATTERN_HORIZONS = (5, 10, 15)
-PATTERN_MAX_AGE = 45  # minutes from first observation
+PATTERN_CONFIRM_WINDOW = 15  # minutes after detection
+PATTERN_MAX_AGE = 45         # maximum post-detection monitoring period
 PATTERN_SUSTAIN_BARS = 3
 
 
-def pattern_lifecycle(x: pd.DataFrame, detections: list[dict]) -> pd.DataFrame:
-    """Chronological, frozen-boundary lifecycle for classical pattern detections.
+def pattern_lifecycle(x: pd.DataFrame, detections: list[dict],
+                      min_rvol: float = 1.2, require_alignment: bool = True,
+                      breakout_atr: float = 0.15, costs_bps: float = 4.0) -> pd.DataFrame:
+    """Causal, fixed-boundary research lifecycle; no orders or trade advice.
 
-    Confirmation requires a fresh close through the boundary after formation,
-    or on the detection candle when the original detector observed the break.
-    A later break cannot be credited retroactively to the detection candle.
-    Returns at 5/10/15m use the confirmation close and only same-session bars.
+    Formation snapshots are clustered by type and nearby time, keeping the
+    earliest detection. A confirmed event requires a NEW subsequent closed-bar
+    crossing, with an optional RVOL/EMA/VWAP filter. The confirmation clock is
+    separate from the monitoring clock. Expiration is not a losing trade.
     """
-    columns = ['Pattern ID', 'Pattern', 'Direction', 'Status', 'Detected (ET)',
-               'Confirmed (ET)', 'Sustained (ET)', 'Finished (ET)',
-               'Boundary', 'Confirmation price', 'RVOL at confirmation',
-               'EMA/VWAP alignment', '5m return %', '10m return %',
-               '15m return %', 'MFE %', 'MAE %', 'Outcome', 'Age (min)']
+    columns = ['Pattern ID','Pattern','Direction','Status','Detected (ET)',
+        'Confirmed (ET)','Sustained (ET)','Finished (ET)','Boundary',
+        'Confirmation price','RVOL at confirmation','EMA/VWAP alignment',
+        '5m return %','10m return %','15m return %','MFE %','MAE %',
+        'Outcome','Age (min)','Net 15m bps','Confirmation quality']
     if x.empty or not detections:
         return pd.DataFrame(columns=columns)
-    x = x.sort_index()
-    close = x.Close.astype(float).to_numpy()
-    high = x.High.astype(float).to_numpy()
-    low = x.Low.astype(float).to_numpy()
-    volume = x.Volume.astype(float).to_numpy()
-    ema9 = pd.Series(close).ewm(span=9, adjust=False).mean().to_numpy()
-    ema20 = pd.Series(close).ewm(span=20, adjust=False).mean().to_numpy()
-    typical = (high + low + close) / 3
-    vwap = np.cumsum(typical * volume) / np.maximum(np.cumsum(volume), 1)
-    idx = x.index
-    rows = []
-    # De-duplicate similar formations in the same local area, but preserve
-    # genuinely distinct formations of the same type later in the session.
-    seen = {}
-    for event in sorted(detections, key=lambda e: e['time']):
-        direction = int(event.get('direction', 0))
-        if direction == 0:
-            # Symmetrical triangles have no directional breakout hypothesis.
-            continue
-        timestamp = event['time']
-        if timestamp not in idx:
-            continue
-        i = int(idx.get_loc(timestamp))
-        boundary = float(event['boundary'])
-        if not np.isfinite(boundary) or boundary <= 0:
-            continue
-        # Same pattern and nearby formation start is a repeated snapshot.
-        family = (event['name'], str(event['start']))
-        if family in seen and (timestamp - seen[family]).total_seconds() < 12*60:
-            continue
-        seen[family] = timestamp
-        deadline = min(len(x)-1, i + PATTERN_MAX_AGE)
-        status = 'Forming'
-        confirm = None
-        sustained = None
-        finished = None
-        outcome = 'Awaiting confirmation'
-        same_day = idx[i].date()
-        # Fixed breakout threshold based on the geometry known at detection.
-        # For forming candidates, require a subsequent close across the frozen
-        # boundary. For breakout observed, detection candle can confirm.
-        tolerance = max(float(np.median(high[max(0,i-20):i+1] -
-                                        low[max(0,i-20):i+1])) * 0.15,
-                        boundary * 0.00003)
-        for j in range(i, deadline + 1):
-            if idx[j].date() != same_day:
-                break
-            directional = direction * (close[j] - boundary)
-            if confirm is None:
-                if directional > tolerance and (j > i or event['status'] in
-                                                 ('Breakout observed', 'Breakdown observed')):
-                    confirm = j
-                    status = 'Confirmed'
-                    outcome = 'Monitoring follow-through'
+    x=x.sort_index()
+    idx=x.index
+    close=x.Close.to_numpy(float); high=x.High.to_numpy(float)
+    low=x.Low.to_numpy(float); volume=x.Volume.to_numpy(float)
+    ema9=pd.Series(close).ewm(span=9,adjust=False).mean().to_numpy()
+    ema20=pd.Series(close).ewm(span=20,adjust=False).mean().to_numpy()
+    tp=(high+low+close)/3
+    vwap=np.cumsum(tp*volume)/np.maximum(np.cumsum(volume),1)
+    rows=[]; accepted=[]
+    for e in sorted(detections,key=lambda d:d['time']):
+        direction=int(e.get('direction',0))
+        if direction not in (-1,1) or e['time'] not in idx: continue
+        i=int(idx.get_loc(e['time']))
+        # Collapse repeatedly scanned snapshots of the same nearby formation.
+        if any(old['name']==e['name'] and
+               abs((e['time']-old['time']).total_seconds())<15*60
+               for old in accepted): continue
+        accepted.append(e)
+        boundary=float(e['boundary'])
+        if not np.isfinite(boundary) or boundary<=0: continue
+        day=idx[i].date()
+        same_end=i
+        while same_end+1<len(idx) and idx[same_end+1].date()==day:
+            same_end+=1
+        monitoring_end=min(i+PATTERN_MAX_AGE,same_end)
+        confirmation_end=min(i+PATTERN_CONFIRM_WINDOW,monitoring_end)
+        atr=max(float(np.median(high[max(0,i-20):i+1]-low[max(0,i-20):i+1])),
+                boundary*0.00003)
+        threshold=breakout_atr*atr
+        confirm=None; sustained=None; finished=None; status='Forming'
+        quality='Not confirmed'; outcome='Awaiting confirmation'
+        rv=np.nan; alignment='N/A'
+        # Require an actual NEW cross AFTER the formation was observed.
+        # A pattern first detected on a breakout bar is not credited retroactively.
+        for j in range(i+1,confirmation_end+1):
+            prev=direction*(close[j-1]-boundary)
+            cur=direction*(close[j]-boundary)
+            if prev>threshold or cur<=threshold: continue
+            prior=volume[max(0,j-20):j]
+            rv=float(volume[j]/prior.mean()) if len(prior)>=10 and prior.mean()>0 else np.nan
+            aligned=(close[j]>vwap[j] and ema9[j]>ema20[j]) if direction==1 else (close[j]<vwap[j] and ema9[j]<ema20[j])
+            alignment='Aligned' if aligned else 'Not aligned'
+            if (not np.isfinite(rv) or rv<min_rvol) or (require_alignment and not aligned):
+                quality='Rejected: weak volume or trend alignment'
                 continue
-            # A close back through the frozen level invalidates the break.
-            if directional < -tolerance:
-                status = 'Failed'
-                finished = j
-                outcome = 'Failed breakout / breakdown'
-                break
-            if sustained is None and j - confirm >= PATTERN_SUSTAIN_BARS - 1:
-                # Three consecutive closes on breakout side, including confirmation.
-                if all(direction * (close[k] - boundary) > tolerance
-                       for k in range(j-PATTERN_SUSTAIN_BARS+1, j+1)):
-                    sustained = j
-                    status = 'Sustained'
-                    outcome = 'Sustained breakout / breakdown'
-        # Expiration only after sufficient completed bars or session end.
-        last = min(deadline, len(x)-1)
-        while last > i and idx[last].date() != same_day:
-            last -= 1
-        session_finished = idx[-1].date() > same_day or (idx[last].hour == 15 and idx[last].minute >= 59)
-        timed_out = last >= i + PATTERN_MAX_AGE or session_finished
-        if status in ('Forming', 'Confirmed') and timed_out:
-            status = 'Expired'
-            finished = last
-            outcome = 'No confirmation' if confirm is None else 'No sustained follow-through'
-        elif status == 'Sustained' and timed_out:
-            finished = last
-            outcome = 'Sustained through observation window'
-        entry = float(close[confirm]) if confirm is not None else np.nan
-        returns = {}
+            confirm=j; status='Confirmed'; quality='Filters passed'
+            outcome='Monitoring follow-through'; break
         if confirm is not None:
-            for horizon in PATTERN_HORIZONS:
-                target = confirm + horizon
-                returns[horizon] = (direction * (close[target] / entry - 1) * 100
-                                    if target < len(x) and idx[target].date() == same_day
-                                    else np.nan)
-            # Excursions use completed post-confirmation highs/lows and are
-            # bounded by failure, expiry or the last available same-day candle.
-            last_eval = finished if finished is not None else last
-            last_eval = max(confirm, last_eval)
-            if direction > 0:
-                mfe = (max(high[confirm:last_eval+1]) / entry - 1) * 100
-                mae = (min(low[confirm:last_eval+1]) / entry - 1) * 100
-            else:
-                mfe = (1 - min(low[confirm:last_eval+1]) / entry) * 100
-                mae = (1 - max(high[confirm:last_eval+1]) / entry) * 100
-            rv = (volume[confirm] / np.mean(volume[max(0,confirm-20):confirm])
-                  if confirm >= 10 and np.mean(volume[max(0,confirm-20):confirm]) > 0
-                  else np.nan)
-            aligned = ((direction > 0 and close[confirm] > vwap[confirm]
-                        and ema9[confirm] > ema20[confirm]) or
-                       (direction < 0 and close[confirm] < vwap[confirm]
-                        and ema9[confirm] < ema20[confirm]))
-            alignment = 'Aligned' if aligned else 'Not aligned'
-        else:
-            returns = {h: np.nan for h in PATTERN_HORIZONS}
-            mfe = mae = rv = np.nan
-            alignment = 'N/A'
-        fmt_time = lambda j: idx[j].strftime('%Y-%m-%d %H:%M') if j is not None else None
-        rows.append({'Pattern ID': f"{event['name']}|{timestamp.isoformat()}",
-                     'Pattern': event['name'],
-                     'Direction': 'Bullish' if direction > 0 else 'Bearish',
-                     'Status': status, 'Detected (ET)': fmt_time(i),
-                     'Confirmed (ET)': fmt_time(confirm),
-                     'Sustained (ET)': fmt_time(sustained),
-                     'Finished (ET)': fmt_time(finished),
-                     'Boundary': round(boundary, 4),
-                     'Confirmation price': round(entry, 4) if np.isfinite(entry) else np.nan,
-                     'RVOL at confirmation': round(rv, 2) if np.isfinite(rv) else np.nan,
-                     'EMA/VWAP alignment': alignment,
-                     **{f'{h}m return %': round(returns[h], 3) if np.isfinite(returns[h])
-                        else np.nan for h in PATTERN_HORIZONS},
-                     'MFE %': round(mfe, 3) if np.isfinite(mfe) else np.nan,
-                     'MAE %': round(mae, 3) if np.isfinite(mae) else np.nan,
-                     'Outcome': outcome,
-                     'Age (min)': int((idx[last]-timestamp).total_seconds()/60)})
-    return pd.DataFrame(rows, columns=columns)
+            for j in range(confirm+1,monitoring_end+1):
+                cur=direction*(close[j]-boundary)
+                if cur < -threshold:
+                    status='Failed'; finished=j; outcome='Closed back across boundary'; break
+                if sustained is None and j-confirm>=PATTERN_SUSTAIN_BARS-1:
+                    if all(direction*(close[k]-boundary)>threshold
+                           for k in range(j-PATTERN_SUSTAIN_BARS+1,j+1)):
+                        sustained=j; status='Sustained'; outcome='Sustained beyond boundary'
+            # Sustained can later fail: preserve its timestamp but mark Failed.
+        now=pd.Timestamp.now(tz=ET)
+        historical=day<now.date()
+        session_over=historical or (day==now.date() and
+                      (not in_market_hours(now)) and now.hour>=16)
+        expired=(same_end>=i+PATTERN_MAX_AGE or session_over)
+        if confirm is None and (confirmation_end==i+PATTERN_CONFIRM_WINDOW or session_over):
+            status='Expired'; finished=confirmation_end
+            outcome='No qualified new crossing within 15m'
+        elif confirm is not None and status=='Confirmed' and expired:
+            status='Expired'; finished=monitoring_end
+            outcome='Confirmed without sustained follow-through'
+        elif status=='Sustained' and expired:
+            finished=monitoring_end
+        entry=close[confirm] if confirm is not None else np.nan
+        returns={h:np.nan for h in PATTERN_HORIZONS}
+        mfe=mae=np.nan
+        if confirm is not None:
+            for h in PATTERN_HORIZONS:
+                k=confirm+h
+                if k<=same_end and k<len(idx):
+                    returns[h]=direction*(close[k]/entry-1)*100
+            end=finished if finished is not None else monitoring_end
+            end=max(confirm,end)
+            mfe=(max(high[confirm:end+1])/entry-1)*100 if direction==1 else (1-min(low[confirm:end+1])/entry)*100
+            mae=(min(low[confirm:end+1])/entry-1)*100 if direction==1 else (1-max(high[confirm:end+1])/entry)*100
+        fmt=lambda k:idx[k].strftime('%Y-%m-%d %H:%M') if k is not None else None
+        end_idx=finished if finished is not None else monitoring_end
+        net=returns[15]*100-costs_bps if np.isfinite(returns[15]) else np.nan
+        rows.append({'Pattern ID':f"{e['name']}|{idx[i].isoformat()}",
+          'Pattern':e['name'],'Direction':'Bullish' if direction==1 else 'Bearish',
+          'Status':status,'Detected (ET)':fmt(i),'Confirmed (ET)':fmt(confirm),
+          'Sustained (ET)':fmt(sustained),'Finished (ET)':fmt(finished),
+          'Boundary':round(boundary,4),
+          'Confirmation price':round(entry,4) if np.isfinite(entry) else np.nan,
+          'RVOL at confirmation':round(rv,2) if np.isfinite(rv) else np.nan,
+          'EMA/VWAP alignment':alignment,
+          **{f'{h}m return %':round(returns[h],3) if np.isfinite(returns[h]) else np.nan for h in PATTERN_HORIZONS},
+          'MFE %':round(mfe,3) if np.isfinite(mfe) else np.nan,
+          'MAE %':round(mae,3) if np.isfinite(mae) else np.nan,
+          'Outcome':outcome,'Age (min)':int((idx[end_idx]-idx[i]).total_seconds()/60),
+          'Net 15m bps':round(net,2) if np.isfinite(net) else np.nan,
+          'Confirmation quality':quality})
+    return pd.DataFrame(rows,columns=columns)
 
 
 def render_pattern_tracker(sym: str, tracker: pd.DataFrame):
@@ -2857,6 +2830,12 @@ def render_consolidated():
     show_extra_markers=st.checkbox('Show detailed Nison and structure markers (can clutter chart)',value=False,key='detailed_research_markers')
     compact_price_axis=st.checkbox('Focus price axis on intraday trading range',value=True,key='compact_price_axis')
     st.caption('Recent formations are prioritized, with earlier context retained. Markers are optional. Formations are experimental, not validated trading signals.')
+    with st.expander('Pattern confirmation research settings', expanded=False):
+        tracker_rvol=st.slider('Minimum confirmation RVOL',0.5,3.0,1.2,0.1,key='tracker_rvol_v29')
+        tracker_align=st.checkbox('Require EMA9/EMA20 and VWAP alignment',value=True,key='tracker_align_v29')
+        tracker_atr=st.slider('Breakout distance (ATR)',0.0,0.8,0.15,0.05,key='tracker_atr_v29')
+        tracker_cost=st.number_input('Round-trip costs (bps)',0.0,30.0,4.0,0.5,key='tracker_cost_v29')
+    st.caption('Pattern confirmation uses a NEW crossing after detection, within 15 completed 1m bars. Filters are experimental, not validated.')
     for sym in SYMBOLS:
         st.markdown(f'### {sym} — unified market view')
         try:
@@ -2931,7 +2910,7 @@ def render_consolidated():
             _overlay_chart_patterns(fig,x,show_patterns=show_patterns and show_extra_markers,max_markers=max_markers)
             if show_classical:
                 classical_events=_classical_pattern_scan(x,step=1)
-                pattern_tracker=pattern_lifecycle(x,classical_events)
+                pattern_tracker=pattern_lifecycle(x,classical_events, min_rvol=tracker_rvol, require_alignment=tracker_align, breakout_atr=tracker_atr, costs_bps=tracker_cost)
                 continuation_events=_intraday_continuation_events(x)  # always count; toggle controls markers only
                 _overlay_classical_patterns(fig,x,classical_events,show_lines=draw_pattern_lines,lines_to_draw=line_count,show_labels=show_pattern_labels,show_markers=classical_markers,tracker=pattern_tracker)
                 if show_continuations and continuation_events:
@@ -3040,7 +3019,10 @@ if not market_is_open:
 
 @st.fragment(run_every=int(refresh_secs) if live and market_is_open else None)
 def _show():
-    # Always render, including after the closing bell. No rerun loop when closed.
+    # A fragment scheduled while open retains its old run_every until the app
+    # script reruns. Force ONE full-app rerun at the close to remove the schedule.
+    if not in_market_hours() and market_is_open:
+        st.rerun(scope="app")
     render_consolidated()
     st.caption(
         f"Alpaca {str(_secrets()[2]).upper()} · 1-min charts / 5-min forecasts · "
