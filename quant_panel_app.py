@@ -96,7 +96,7 @@ import streamlit as st
 
 ET = ZoneInfo("America/New_York")
 ALPACA_BASE = "https://data.alpaca.markets/v2"
-SYMBOLS = ("QQQ",)
+SYMBOLS = ("SPY", "QQQ")
 LOAD_DAYS = 7            # calendar days of 1-min bars (covers ~5 sessions)
 BAR_MIN = 5              # the graded bar size
 Z_WINDOW = 20            # bars for the rolling mean/std
@@ -736,7 +736,7 @@ def original_weekly_stage(daily: pd.DataFrame, now=None) -> dict:
 
 def relative_strength_context(spy5: pd.DataFrame, qqq5: pd.DataFrame) -> dict:
     j=pd.concat([spy5.Close.rename('SPY'),qqq5.Close.rename('QQQ')],axis=1).dropna()
-    if len(j)<13: return {'text':'Insufficient synchronized QQQ bars'}
+    if len(j)<13: return {'text':'Insufficient synchronized SPY/QQQ bars'}
     ratio=j.QQQ/j.SPY
     r3=float((ratio.iloc[-1]/ratio.iloc[-4]-1)*10000)
     r12=float((ratio.iloc[-1]/ratio.iloc[-13]-1)*10000)
@@ -744,7 +744,7 @@ def relative_strength_context(spy5: pd.DataFrame, qqq5: pd.DataFrame) -> dict:
             'text':f'QQQ/SPY relative strength: {r3:+.1f} bps over 15m; {r12:+.1f} bps over 60m. Positive means QQQ outperformed SPY; this is not a directional probability.'}
 
 # -------------------------------------------------------- forward direction research
-"""Walk-forward directional research for 5-minute QQQ bars.
+"""Walk-forward directional research for 5-minute SPY/QQQ bars.
 No orders. Probabilities are uncalibrated model estimates, with held-out diagnostics.
 Includes Edwards-Magee-inspired causal structural features.
 """
@@ -853,7 +853,7 @@ def make_features(bars, benchmark=None):
         # Steve Nison candlestick research, Chapters 3-7. Every signal is
         # timestamped at its FINAL completed candle, never retroactively.
         # Intraday windows are strictly non-overlapping candle ranges; most
-        # QQQ 5m bars overlap, so a zero is normal, not missing data.
+        # SPY/QQQ 5m bars overlap, so a zero is normal, not missing data.
         o=d.Open.astype(float); hi=d.High.astype(float); lo=d.Low.astype(float)
         rng=(hi-lo).replace(0,np.nan)
         body=(close-o).abs(); upper=hi-pd.concat([o,close],axis=1).max(axis=1)
@@ -968,7 +968,7 @@ def make_features(bars, benchmark=None):
         d['pring_roc_price_confirm'] = np.select(
             [(roc6 > 0) & (close > prior6hi), (roc6 < 0) & (close < prior6lo)],
             [1.0,-1.0], default=0.0)
-        # Relative strength feature: historical QQQ/SPY or QQQ ratio,
+        # Relative strength feature: historical QQQ/SPY or SPY/QQQ ratio,
         # causal, synchronized completed 5m bars. Do not forward-fill missing bars.
         if aligned is not None:
             bench=aligned.reindex(d.index)
@@ -1667,8 +1667,11 @@ def render_forward(sym: str, five: pd.DataFrame | None = None, price_bias: str =
                                    ci_alpha=float(ci_alpha), n_tests=int(ci_tests))
         baseline = evaluate_forward(history, cost_bps=cost, features=BASE_FEATURES)
         weinstein = evaluate_forward(history, cost_bps=cost, features=WEINSTEIN_COMBINED)
-        other_history = pd.DataFrame()  # QQQ-only: no SPY data fetch
-        rs_model = {}  # no cross-symbol model in QQQ-only mode
+        other_sym = 'SPY' if sym == 'QQQ' else 'QQQ'
+        other_history = _forward_history(other_sym, _bucket(live, int(refresh_secs)) // 5, days)
+        rs_model = evaluate_forward(history, cost_bps=cost,
+                                    features=WEINSTEIN_ORIGINAL_TEST,
+                                    benchmark=other_history)
     except Exception as exc:
         st.warning(f'Forecast research unavailable: {exc}')
         return
@@ -1715,6 +1718,21 @@ def render_forward(sym: str, five: pd.DataFrame | None = None, price_bias: str =
                          'V6 n': old.get('n_test'), 'Weinstein n': new.get('n_test')})
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
         st.caption('Different feature warmups can produce different samples; this comparison is exploratory, not a matched-sample causal test. Do not trade based on the expanded model until independently validated.')
+    with st.expander('Original Weinstein: relative-strength feature ablation', expanded=False):
+        st.caption('New experimental model adds causal 15m/60m ETF-relative-strength features to the Weinstein intraday model. It does NOT substitute intraday bars for the original 30-week stage. Forecasts above remain unchanged.')
+        rows=[]
+        for h in HORIZONS:
+            old,new=weinstein.get(h,{}),rs_model.get(h,{})
+            rows.append({'Horizon':f'{5*h}m',
+                         'Without RS accuracy':f'{old["accuracy"]:.1%}' if old.get('status')=='ok' else 'N/A',
+                         'With RS accuracy':f'{new["accuracy"]:.1%}' if new.get('status')=='ok' else 'N/A',
+                         'Without RS net bps':round(old['mean_net_bps'],2) if old.get('status')=='ok' else None,
+                         'With RS net bps':round(new['mean_net_bps'],2) if new.get('status')=='ok' else None,
+                         'Without RS Brier':round(old['brier'],3) if old.get('status')=='ok' else None,
+                         'With RS Brier':round(new['brier'],3) if new.get('status')=='ok' else None,
+                         'With RS n':new.get('n_test')})
+        st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+        st.caption('Exploratory single chronological holdout, not rolling walk-forward; different warmups may change the evaluated sample. Positive numbers do not establish a tradable edge. Raw probabilities are uncalibrated.')
     with st.expander('Pring book-based momentum: KST, DI/ADX and price confirmation', expanded=False):
         st.caption('Source: Technical Analysis Explained, Fourth Edition, Chapters 10-12 (uploaded scan, PDF pp. 98-136). KST uses the short-term row of Table 12-2; five-minute application is experimental. The existing forecast above is unchanged.')
         try:
@@ -1756,6 +1774,53 @@ def render_forward(sym: str, five: pd.DataFrame | None = None, price_bias: str =
             st.caption('Single chronological holdout only; samples may differ due to indicator warmup. Do not interpret raw probabilities as calibrated or promote this research model to trade readiness without matched-sample, walk-forward validation and costs.')
         except Exception as exc:
             st.info(f'Pring book comparison unavailable: {exc}')
+    with st.expander('Pring full-book research — volume, relative strength and trend quality', expanded=False):
+        st.caption('Source: Technical Analysis Explained, 4th ed., Chs. 16, 22-24, 29-31. '
+                   'These are causal 5-minute adaptations. No advance/decline breadth is calculated: '
+                   'that requires constituent-level market data. The main forecasts above are unchanged.')
+        try:
+            # Both comparisons use identical feature warmup and the same benchmark;
+            # this is an ablation of the new volume/RS features, not a calibrated forecast.
+            control_features = PRING_FULL_COMBINED[:-len(PRING_FULL_FEATURES)]
+            control = evaluate_forward(history, cost_bps=cost,
+                features=control_features, benchmark=other_history)
+            expanded = evaluate_forward(history, cost_bps=cost,
+                features=PRING_FULL_COMBINED, benchmark=other_history)
+            rows=[]
+            for h in HORIZONS:
+                a,b=control.get(h,{}),expanded.get(h,{})
+                def cell(r,k,fmt):
+                    return fmt.format(r[k]) if r.get('status')=='ok' else 'N/A'
+                rows.append({'Horizon':f'{5*h}m',
+                    'Control accuracy':cell(a,'accuracy','{:.1%}'),
+                    'Full-book accuracy':cell(b,'accuracy','{:.1%}'),
+                    'Control net bps':cell(a,'mean_net_bps','{:+.2f}'),
+                    'Full-book net bps':cell(b,'mean_net_bps','{:+.2f}'),
+                    'Control Brier':cell(a,'brier','{:.3f}'),
+                    'Full-book Brier':cell(b,'brier','{:.3f}'),
+                    'Control n':a.get('n_test','N/A'),
+                    'Expanded n':b.get('n_test','N/A')})
+            st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+            feat=make_features(history,benchmark=other_history)
+            if not feat.empty:
+                z=feat.iloc[-1]
+                cols=st.columns(3)
+                for col,name,title in zip(cols,
+                    ['pring_obv_pressure','pring_vol_trend_ratio','pring_relative_momentum'],
+                    ['OBV pressure (6 bars)','Volume trend ratio','Relative momentum vs other ETF']):
+                    v=z.get(name,np.nan)
+                    col.metric(title, f'{v:+.2f}' if pd.notna(v) else 'N/A')
+                cols=st.columns(3)
+                for col,name,title in zip(cols,
+                    ['pring_trend_volume_agreement','pring_effort_result','pring_climax_candidate'],
+                    ['Trend-volume agreement','Price progress / volume','Climax candidate']):
+                    v=z.get(name,np.nan)
+                    col.metric(title, f'{v:+.2f}' if pd.notna(v) else 'N/A')
+            st.caption('A volume climax is a warning, not a reversal prediction. '
+                       'Single chronological holdout, potentially different warmups and small samples; '
+                       'do not interpret raw probabilities as calibrated or infer a tradable edge.')
+        except Exception as exc:
+            st.info(f'Full-book Pring comparison unavailable: {exc}')
     with st.expander('Steve Nison — candlestick context and predictive feature test', expanded=False):
         st.caption('Source: Japanese Candlestick Charting Techniques, 2nd ed., Chs. 3–7. '
                    'Experimental completed-5m adaptations. The primary forecasts above remain unchanged.')
@@ -2825,376 +2890,225 @@ def clean_price_chart(sym: str, x: pd.DataFrame) -> go.Figure:
     return fig
 
 
-def v31_regime(x: pd.DataFrame) -> dict:
-    """Causal descriptive QQQ trend regime; all inputs are completed bars."""
-    if len(x) < 25:
-        return {'regime':'Warming up','detail':'Need 25 completed candles'}
-    c=x.Close.astype(float)
-    ema9=c.ewm(span=9,adjust=False).mean()
-    ema20=c.ewm(span=20,adjust=False).mean()
-    last=x.iloc[-1]
-    vwap=float(last.VWAP)
-    atr=max(float((x.High-x.Low).tail(20).median()),float(c.iloc[-1])*.00003)
-    slope=float((ema20.iloc[-1]-ema20.iloc[-6])/atr)
-    width=float((x.High.tail(20).max()-x.Low.tail(20).min())/atr)
-    if c.iloc[-1]>vwap and ema9.iloc[-1]>ema20.iloc[-1] and slope>.12:
-        regime='Trending up'
-    elif c.iloc[-1]<vwap and ema9.iloc[-1]<ema20.iloc[-1] and slope<-.12:
-        regime='Trending down'
-    elif abs(slope)<.12 and width<5:
-        regime='Range-bound'
-    else:
-        regime='Transition / mixed'
-    return {'regime':regime,'detail':f'EMA20 5m slope {slope:+.2f} ATR; 20m width {width:.1f} ATR; price {"above" if c.iloc[-1]>vwap else "below"} VWAP'}
-
-
-def v31_pattern_family(name: str) -> str:
-    if name in ('Rising wedge','Falling wedge','Double top','Double bottom',
-                'Head and shoulders','Inverse head and shoulders'):
-        return 'Reversal candidate'
-    if name in ('Bull flag','Bear flag','Cup and handle candidate'):
-        return 'Continuation candidate'
-    return 'Breakout structure'
-
-
-def v31_unique_events(tracker: pd.DataFrame, tolerance_minutes: int = 3) -> pd.DataFrame:
-    """One representative per same-direction confirmation cluster; retain raw audit separately."""
-    if tracker.empty or 'Confirmed (ET)' not in tracker:
-        return tracker.copy()
-    confirmed=tracker.dropna(subset=['Confirmed (ET)']).copy()
-    if confirmed.empty:return confirmed
-    confirmed['_ts']=pd.to_datetime(confirmed['Confirmed (ET)'])
-    confirmed=confirmed.sort_values(['_ts','Direction','Pattern'])
-    clusters=[]
-    for _,r in confirmed.iterrows():
-        match=next((c for c in clusters if c['direction']==r['Direction'] and
-                    abs((r['_ts']-c['ts']).total_seconds())<=tolerance_minutes*60),None)
-        if match is None:
-            clusters.append({'ts':r['_ts'],'direction':r['Direction'],'members':[r]})
-        else:match['members'].append(r)
-    rows=[]
-    for group in clusters:
-        members=group['members']
-        # Ranking is a descriptive priority, not a fitted predictive score.
-        ranked=sorted(members,key=lambda r:(r['Status'] not in ('Sustained','Confirmed'),
-            -(float(r['RVOL at confirmation']) if pd.notna(r['RVOL at confirmation']) else 0)))
-        r=ranked[0].drop(labels=['_ts']).to_dict()
-        r['Overlapping patterns']=', '.join(dict.fromkeys(z['Pattern'] for z in members))
-        r['Overlap count']=len(members)
-        rows.append(r)
-    return pd.DataFrame(rows)
-
-
-def v31_rank_active(detections: list, tracker: pd.DataFrame, x: pd.DataFrame):
-    """Latest active formation per direction; no hindsight outcome used for priority."""
-    if tracker.empty or not detections:return []
-    active=tracker[tracker['Status'].isin(['Forming','Confirmed','Sustained'])]
-    if active.empty:return []
-    latest=x.index[-1]
-    chosen=[]
-    for direction in ('Bullish','Bearish'):
-        candidates=active[active['Direction']==direction].copy()
-        if candidates.empty:continue
-        candidates['_dt']=pd.to_datetime(candidates['Detected (ET)'])
-        candidates=candidates.sort_values('_dt',ascending=False)
-        # Prefer fresh formations; do not call stale historical patterns active.
-        for _,r in candidates.iterrows():
-            ts=pd.Timestamp(r['Detected (ET)']).tz_localize(x.index.tz)
-            if (latest-ts).total_seconds()>45*60:continue
-            e=next((e for e in detections if e['name']==r['Pattern'] and e['time']==ts),None)
-            if e is not None:
-                chosen.append((e,r));break
-    return chosen
-
-
-def render_v31_audit(sym,x,detections,tracker,cost):
-    st.markdown('#### Pattern audit — QQQ only')
-    unique=v31_unique_events(tracker)
-    c1,c2,c3=st.columns(3)
-    c1.metric('Raw detections',len(tracker))
-    c2.metric('Unique confirmed events',len(unique))
-    c3.metric('Overlap labels removed',max(0,int(tracker['Confirmed (ET)'].notna().sum())-len(unique)) if not tracker.empty else 0)
-    if not unique.empty:
-        st.dataframe(unique.drop(columns=['Pattern ID'],errors='ignore'),hide_index=True,use_container_width=True)
-        st.download_button('Download unique breakout events CSV',unique.to_csv(index=False),
-            file_name='QQQ_v31_unique_events.csv',mime='text/csv',key=f'v31_unique_{sym}')
-    else:st.caption('No confirmed events yet; do not interpret expired formations as losses.')
-    with st.expander('All raw detections (including overlapping / expired)',expanded=False):
-        if not tracker.empty:
-            st.dataframe(tracker,hide_index=True,use_container_width=True)
-            st.download_button('Download raw pattern audit CSV',tracker.to_csv(index=False),
-                file_name='QQQ_v31_raw_patterns.csv',mime='text/csv',key=f'v31_raw_{sym}')
-    st.caption('Unique event clustering groups same-direction confirmations within 3 minutes. '
-               'Pattern statuses are descriptive; net returns assume configured costs and are not validated trading results.')
-
-
-
-# -------------------------- V32: causal QQQ directional-event research
-# All decisions are evaluated at the close of a completed one-minute candle.
-def v32_directional_events(x, cost_bps=4.0, cooldown=5):
-    """Independent trend/breakout/continuation/reversal observations.
-
-    No forward data are consulted for detection; forward results are calculated
-    only once the entire requested horizon is present in the same session.
-    """
-    cols=['Time (ET)','Event','Direction','Price','Evidence','RVOL',
-          '5m bps','10m bps','15m bps','MFE 15m bps','MAE 15m bps',
-          'Net 15m bps','Status']
-    if len(x)<23:
-        return pd.DataFrame(columns=cols)
-    d=x.sort_index()
-    close=d.Close.to_numpy(dtype=float)
-    high=d.High.to_numpy(dtype=float)
-    low=d.Low.to_numpy(dtype=float)
-    e9=d.EMA9.to_numpy(dtype=float)
-    e20=d.EMA20.to_numpy(dtype=float)
-    vwap=d.VWAP.to_numpy(dtype=float)
-    vol=d.RVOL20.to_numpy(dtype=float)
-    rows=[]; last_seen={}
-    for i in range(21,len(d)):
-        # Rolling levels exclude the candle being evaluated.
-        prior_hi=float(np.max(high[i-12:i]))
-        prior_lo=float(np.min(low[i-12:i]))
-        prev_hi=float(np.max(high[i-13:i-1]))
-        prev_lo=float(np.min(low[i-13:i-1]))
-        bull=close[i]>vwap[i] and e9[i]>e20[i]
-        bear=close[i]<vwap[i] and e9[i]<e20[i]
-        prev_bull=close[i-1]>vwap[i-1] and e9[i-1]>e20[i-1]
-        prev_bear=close[i-1]<vwap[i-1] and e9[i-1]<e20[i-1]
-        candidates=[]
-        if bull and not prev_bull:
-            candidates.append(('Trend transition',1,'Price above VWAP; EMA9 above EMA20'))
-        if bear and not prev_bear:
-            candidates.append(('Trend transition',-1,'Price below VWAP; EMA9 below EMA20'))
-        if close[i]>prior_hi and close[i-1]<=prev_hi:
-            candidates.append(('12-bar breakout',1,f'Close above prior 12-bar high {prior_hi:.2f}'))
-        if close[i]<prior_lo and close[i-1]>=prev_lo:
-            candidates.append(('12-bar breakout',-1,f'Close below prior 12-bar low {prior_lo:.2f}'))
-        if pd.notna(d.ORHigh.iloc[i]) and pd.notna(d.ORHigh.iloc[i-1]):
-            oh=float(d.ORHigh.iloc[i]); ol=float(d.ORLow.iloc[i])
-            if close[i]>oh and close[i-1]<=oh:
-                candidates.append(('Opening range breakout',1,f'Close above OR high {oh:.2f}'))
-            if close[i]<ol and close[i-1]>=ol:
-                candidates.append(('Opening range breakout',-1,f'Close below OR low {ol:.2f}'))
-        # Follow-through after a prior 12-bar breakout, not a new geometry label.
-        if i>=24:
-            if bull and close[i]>close[i-3] and np.min(close[i-2:i+1])>e20[i] and close[i]>prior_hi:
-                candidates.append(('Continuation',1,'Above EMA20; 3-bar progress; prior high exceeded'))
-            if bear and close[i]<close[i-3] and np.max(close[i-2:i+1])<e20[i] and close[i]<prior_lo:
-                candidates.append(('Continuation',-1,'Below EMA20; 3-bar progress; prior low broken'))
-        # Warning is not a reversal prediction; flag loss of short-term momentum.
-        if e9[i]<e9[i-1] and e9[i-1]>=e9[i-2] and close[i]<e9[i] and close[i-1]>vwap[i-1]:
-            candidates.append(('Momentum warning',-1,'EMA9 turns down; close below EMA9'))
-        if e9[i]>e9[i-1] and e9[i-1]<=e9[i-2] and close[i]>e9[i] and close[i-1]<vwap[i-1]:
-            candidates.append(('Momentum warning',1,'EMA9 turns up; close above EMA9'))
-        for name,sign,evidence in candidates:
-            key=(name,sign)
-            if i-last_seen.get(key,-1000)<cooldown:
-                continue
-            last_seen[key]=i
-            row={'Time (ET)':d.index[i].strftime('%Y-%m-%d %H:%M'),
-                 'Event':name,'Direction':'Bullish' if sign>0 else 'Bearish',
-                 'Price':round(close[i],4),'Evidence':evidence,
-                 'RVOL':round(vol[i],2) if np.isfinite(vol[i]) else np.nan}
-            for minutes in (5,10,15):
-                j=i+minutes
-                available=j<len(d) and d.index[j].date()==d.index[i].date() and (d.index[j]-d.index[i])==pd.Timedelta(minutes=minutes)
-                row[f'{minutes}m bps']=round(sign*(close[j]/close[i]-1)*10000,2) if available else np.nan
-            end=i+15
-            available=end<len(d) and d.index[end].date()==d.index[i].date() and (d.index[end]-d.index[i])==pd.Timedelta(minutes=15)
-            if available:
-                favorable=sign*(high[i+1:end+1]/close[i]-1)*10000 if sign>0 else sign*(low[i+1:end+1]/close[i]-1)*10000
-                adverse=sign*(low[i+1:end+1]/close[i]-1)*10000 if sign>0 else sign*(high[i+1:end+1]/close[i]-1)*10000
-                row['MFE 15m bps']=round(max(0,float(np.max(favorable))),2)
-                row['MAE 15m bps']=round(min(0,float(np.min(adverse))),2)
-                row['Net 15m bps']=round(row['15m bps']-cost_bps,2)
-                row['Status']='Evaluated'
-            else:
-                row['MFE 15m bps']=np.nan;row['MAE 15m bps']=np.nan
-                row['Net 15m bps']=np.nan;row['Status']='Pending 15m / session ended'
-            rows.append(row)
-    return pd.DataFrame(rows,columns=cols)
-
-
-def render_v32_timeline(x):
-    st.markdown('#### QQQ | Directional event timeline (completed 1m candles)')
-    a,b=st.columns(2)
-    with a:
-        cost=st.number_input('V32 assumed round-trip cost (bps)',min_value=0.0,max_value=30.0,value=4.0,step=0.5,key='v32_cost')
-    with b:
-        cooldown=st.slider('Minimum separation of same-type events (minutes)',3,20,5,key='v32_cooldown')
-    events=v32_directional_events(x,cost_bps=cost,cooldown=cooldown)
-    if events.empty:
-        st.info('No directional events yet. Requires 23 completed 1-minute candles.')
-        return
-    latest=events.iloc[-1]
-    evaluated=events[events['Status']=='Evaluated']
-    c1,c2,c3=st.columns(3)
-    c1.metric('Events detected',str(len(events)))
-    c2.metric('15m outcomes available',str(len(evaluated)))
-    c3.metric('Latest observation',latest['Event'])
-    st.dataframe(events.iloc[::-1],hide_index=True,use_container_width=True,height=360)
-    st.download_button('Download QQQ directional events CSV',events.to_csv(index=False).encode('utf-8'),
-                       file_name='QQQ_directional_events_v32.csv',mime='text/csv',key='v32_events_download')
-    if not evaluated.empty:
-        summary=evaluated.groupby(['Event','Direction']).agg(
-            observations=('Net 15m bps','size'),mean_net_bps=('Net 15m bps','mean'),
-            mean_mfe_bps=('MFE 15m bps','mean'),mean_mae_bps=('MAE 15m bps','mean')).reset_index()
-        with st.expander('Directional event outcomes by category',expanded=False):
-            st.dataframe(summary,hide_index=True,use_container_width=True)
-    st.caption('Research observations only, not trade signals. The timeline is reconstructed from available completed candles; it is not a persistent real-time alert ledger. Events overlap and are not independent. Costs are hypothetical.')
-
-
-# V33: compact, QQQ-only market structure dashboard.
-# This is a descriptive research display, NOT a validated entry system.
-def v33_market_state(x):
-    if len(x) < 25:
-        return {'state':'WARMING UP','detail':'Need 25 completed candles','direction':0}
-    r=x.iloc[-1]
-    c=float(r.Close); e9=float(r.EMA9); e20=float(r.EMA20); vw=float(r.VWAP)
-    atr=float((x.High-x.Low).tail(14).mean())
-    slope=float(x.EMA20.iloc[-1]-x.EMA20.iloc[-6])
-    high6=float(x.High.iloc[-7:-1].max()); low6=float(x.Low.iloc[-7:-1].min())
-    bull=c>vw and e9>e20 and slope>0
-    bear=c<vw and e9<e20 and slope<0
-    state='UPTREND' if bull else 'DOWNTREND' if bear else 'TRANSITION / RANGE'
-    direction=1 if bull else -1 if bear else 0
-    detail=(f'Close ${c:.2f} | VWAP ${vw:.2f} | EMA9 ${e9:.2f} | EMA20 ${e20:.2f} | '
-            f'Prior 6m high ${high6:.2f}, low ${low6:.2f} | mean 14-bar range ${atr:.2f}')
-    return {'state':state,'detail':detail,'direction':direction}
-
-
-def v33_events(x, cost_bps=4.0, cooldown=12, min_break_atr=0.20):
-    """Causal event detection. Future candles are used ONLY to score past events.
-
-    One directional event per cooldown; no standalone EMA9-turn warnings.
-    Breakout requires meaningful distance beyond a prior closed-bar level.
-    """
-    cols=['Time ET','Event','Side','Close','Level','RVOL','Evidence',
-          '5m bps','10m bps','15m bps','MFE 15m bps','MAE 15m bps','Net 15m bps']
-    if len(x)<26:return pd.DataFrame(columns=cols)
-    d=x.sort_index(); rows=[]; last_event=-10000
-    close=d.Close.to_numpy(float); high=d.High.to_numpy(float); low=d.Low.to_numpy(float)
-    ema9=d.EMA9.to_numpy(float); ema20=d.EMA20.to_numpy(float)
-    vw=d.VWAP.to_numpy(float); rv=d.RVOL20.to_numpy(float)
-    for i in range(25,len(d)):
-        atr=max(float(np.mean(high[i-14:i]-low[i-14:i])),close[i]*.00005)
-        hi=float(max(high[i-12:i])); lo=float(min(low[i-12:i]))
-        up=close[i]>vw[i] and ema9[i]>ema20[i]
-        dn=close[i]<vw[i] and ema9[i]<ema20[i]
-        prev_up=close[i-1]>vw[i-1] and ema9[i-1]>ema20[i-1]
-        prev_dn=close[i-1]<vw[i-1] and ema9[i-1]<ema20[i-1]
-        choices=[]
-        if up and not prev_up:choices.append(('Trend shift',1,float(vw[i]),'VWAP reclaimed; EMA9 above EMA20'))
-        if dn and not prev_dn:choices.append(('Trend shift',-1,float(vw[i]),'VWAP lost; EMA9 below EMA20'))
-        if close[i]>hi+min_break_atr*atr and close[i-1]<=max(high[i-13:i-1]):
-            choices.append(('Range breakout',1,hi,'Close above prior 12-bar high + ATR buffer'))
-        if close[i]<lo-min_break_atr*atr and close[i-1]>=min(low[i-13:i-1]):
-            choices.append(('Range breakdown',-1,lo,'Close below prior 12-bar low - ATR buffer'))
-        if pd.notna(d.ORHigh.iloc[i]):
-            oh=float(d.ORHigh.iloc[i]); ol=float(d.ORLow.iloc[i])
-            if close[i]>oh+min_break_atr*atr and close[i-1]<=oh:
-                choices.append(('Opening-range break',1,oh,'15m opening high crossed'))
-            if close[i]<ol-min_break_atr*atr and close[i-1]>=ol:
-                choices.append(('Opening-range break',-1,ol,'15m opening low crossed'))
-        # Confirmed structure failure, not a one-minute EMA9 wobble.
-        if i>=27 and close[i]<lo and close[i-1]>=min(low[i-13:i-1]) and not dn:
-            choices.append(('Structure warning',-1,lo,'Prior 12-bar support lost; trend not aligned'))
-        if i>=27 and close[i]>hi and close[i-1]<=max(high[i-13:i-1]) and not up:
-            choices.append(('Structure warning',1,hi,'Prior 12-bar resistance reclaimed; trend not aligned'))
-        if not choices or i-last_event<cooldown:continue
-        # One event per candle; structural break takes precedence over trend shift.
-        priority={'Opening-range break':0,'Range breakout':1,'Range breakdown':1,'Structure warning':2,'Trend shift':3}
-        choices.sort(key=lambda z:priority.get(z[0],9))
-        name,side,level,evidence=choices[0]; last_event=i
-        row={'Time ET':d.index[i].strftime('%Y-%m-%d %H:%M'),'Event':name,
-             'Side':'UP' if side==1 else 'DOWN','Close':round(close[i],3),
-             'Level':round(level,3),'RVOL':round(rv[i],2) if np.isfinite(rv[i]) else np.nan,
-             'Evidence':evidence}
-        for m in (5,10,15):
-            j=i+m; valid=(j<len(d) and d.index[j]-d.index[i]==pd.Timedelta(minutes=m)
-                             and d.index[j].date()==d.index[i].date())
-            row[f'{m}m bps']=round(side*(close[j]/close[i]-1)*10000,2) if valid else np.nan
-        j=i+15
-        if j<len(d) and d.index[j]-d.index[i]==pd.Timedelta(minutes=15) and d.index[j].date()==d.index[i].date():
-            fav=(high[i+1:j+1]/close[i]-1)*10000 if side==1 else (1-low[i+1:j+1]/close[i])*10000
-            adv=(low[i+1:j+1]/close[i]-1)*10000 if side==1 else (1-high[i+1:j+1]/close[i])*10000
-            row['MFE 15m bps']=round(max(0,float(fav.max())),2)
-            row['MAE 15m bps']=round(min(0,float(adv.min())),2)
-            row['Net 15m bps']=round(row['15m bps']-cost_bps,2)
-        else:
-            row['MFE 15m bps']=np.nan;row['MAE 15m bps']=np.nan;row['Net 15m bps']=np.nan
-        rows.append(row)
-    return pd.DataFrame(rows,columns=cols)
-
-
 def render_consolidated():
-    sym='QQQ'
-    try:
-        raw=fetch_bars_1m(sym,_bucket(live,int(refresh_secs)))
-        if raw.empty:
-            st.warning('QQQ data unavailable. Check Alpaca connection.');return
-        dates=sorted(set(raw.index.date)); day=raw[raw.index.date==dates[-1]]
-        prev=raw[raw.index.date==dates[-2]] if len(dates)>1 else None
-        complete=completed_1m(day)
-        if complete.empty:
-            st.info('Waiting for a completed QQQ 1-minute candle.');return
-        x=price_action_features(complete,prev,bar_minutes=1)
-        state=v33_market_state(x)
-        last=x.iloc[-1]
-        now=pd.Timestamp.now(tz=ET); bar_end=x.index[-1]+pd.Timedelta(minutes=1)
-        if bar_end.date()==now.date() and in_market_hours(now) and (now-bar_end).total_seconds()>120:
-            st.warning(f'Data delayed: latest completed candle ended {bar_end.strftime("%H:%M ET")}.')
-        a,b,c,d=st.columns(4)
-        a.metric('QQQ',f'${float(last.Close):.2f}')
-        b.metric('Market state',state['state'])
-        c.metric('Price vs VWAP','ABOVE' if last.Close>last.VWAP else 'BELOW')
-        d.metric('Last candle',bar_end.strftime('%H:%M ET'))
-        st.caption(state['detail'])
-        fig=clean_price_chart(sym,x)
-        # Classical patterns are disabled by default; opt in only for research.
-        with st.expander('Chart display options',expanded=False):
-            show_patterns=st.checkbox('Overlay experimental classical patterns',value=False,key='v33_classical')
-        if show_patterns and len(x)>=55:
-            candidates=_classical_pattern_scan(x,step=1)
-            _overlay_classical_patterns(fig,x,candidates,show_lines=True,lines_to_draw=2,
-                                        show_labels=True,show_markers=False)
-        st.plotly_chart(fig,use_container_width=True,key='v33_qqq_chart',
-                        config={'scrollZoom':True,'displaylogo':False})
-        with st.expander('Event detection settings',expanded=False):
-            cost=st.number_input('Assumed round-trip cost (bps)',0.0,30.0,4.0,0.5,key='v33_cost')
-            cooldown=st.slider('Minimum minutes between events',5,30,12,key='v33_cooldown')
-            buffer=st.slider('Breakout distance (ATR multiple)',0.0,0.8,0.20,0.05,key='v33_buffer')
-        events=v33_events(x,cost,cooldown,buffer)
-        st.markdown('#### Meaningful directional events')
-        if events.empty:
-            st.info('No qualifying structural event in the completed candles. This is not a buy/sell signal.')
-        else:
-            recent=events.iloc[::-1].head(12)
-            st.dataframe(recent,hide_index=True,use_container_width=True,height=min(480,55+len(recent)*36))
-            st.download_button('Export all QQQ events',events.to_csv(index=False).encode('utf-8'),
-                               'QQQ_v33_events.csv','text/csv',key='v33_export')
-            evaluated=events['Net 15m bps'].dropna()
-            if len(evaluated):
-                st.caption(f'Completed 15m outcomes: {len(evaluated)} | mean hypothetical net: '
-                           f'{evaluated.mean():+.1f} bps | positive: {(evaluated>0).mean():.0%}. '
-                           'Overlapping intraday observations; not independent or validated.')
-        st.caption('Research only: observations are not entry instructions. Returns assume fills at the signal close; '
-                   'actual execution, spread and slippage may differ.')
-    except Exception as exc:
-        st.error(f'QQQ dashboard error: {exc}')
+    st.markdown("""<style>
+    .unified-metric {min-height: 104px; padding: 8px 10px; margin-bottom: 8px;}
+    .unified-metric-label {font-size: 0.85rem; line-height: 1.35; color: var(--text-color); opacity: .8;}
+    .unified-metric-value {font-size: clamp(1.05rem, 1.65vw, 1.55rem); font-weight: 600;
+        line-height: 1.3; overflow-wrap: anywhere; white-space: normal; margin-top: 9px;}
+    @media (max-width: 760px) {.unified-metric-value {font-size: 1.05rem;}}
+    </style>""", unsafe_allow_html=True)
+    st.caption('SPY and QQQ price charts use completed 1-minute candles; the existing predictive models still forecast from completed 5-minute bars. Chart-pattern rules are experimental 1-minute adaptations.')
+    show_patterns=st.checkbox('Show chart-pattern markers on SPY and QQQ',value=False,key='show_chart_patterns_both')
+    max_markers=st.slider('Maximum structure markers per ETF (whole session)',5,60,15,5,key='whole_session_marker_limit')
+    show_classical=st.checkbox('Show classical forming patterns (H&S, tops/bottoms, triangles, flags, wedges, cup)',value=True,key='show_classical_patterns')
+    draw_pattern_lines=st.checkbox('Draw classical pattern trendlines and necklines',value=True,key='draw_classical_lines')
+    line_count=st.slider('Number of formations with lines (recent prioritized)',1,6,4,key='classical_line_count_v25')
+    show_pattern_labels=st.checkbox('Label classical patterns directly on chart',value=True,key='classical_pattern_labels')
+    classical_markers=st.checkbox('Show classical pattern markers (optional)',value=False,key='classical_marker_details')
+    show_continuations=st.checkbox('Show early trend-continuation markers',value=False,key='classical_continuations')
+    show_extra_markers=st.checkbox('Show detailed Nison and structure markers (can clutter chart)',value=False,key='detailed_research_markers')
+    compact_price_axis=st.checkbox('Focus price axis on intraday trading range',value=True,key='compact_price_axis')
+    st.caption('Recent formations are prioritized, with earlier context retained. Markers are optional. Formations are experimental, not validated trading signals.')
+    with st.expander('Pattern confirmation research settings', expanded=False):
+        tracker_rvol=st.slider('Minimum confirmation RVOL',0.5,3.0,1.2,0.1,key='tracker_rvol_v29')
+        tracker_align=st.checkbox('Require EMA9/EMA20 and VWAP alignment',value=True,key='tracker_align_v29')
+        tracker_atr=st.slider('Breakout distance (ATR)',0.0,0.8,0.15,0.05,key='tracker_atr_v29')
+        tracker_cost=st.number_input('Round-trip costs (bps)',0.0,30.0,4.0,0.5,key='tracker_cost_v29')
+        tracker_window=st.slider('Confirmation timeout (minutes)',5,30,15,5,key='tracker_window_v30')
+    st.caption('Pattern confirmation uses a NEW crossing after detection, within the configured number of completed 1m bars. Filters are experimental, not validated.')
+    for sym in SYMBOLS:
+        st.markdown(f'### {sym} — unified market view')
+        try:
+            raw=fetch_bars_1m(sym,_bucket(live,int(refresh_secs)))
+            if raw.empty:st.warning(f'{sym}: no Alpaca data');continue
+            dates=sorted(set(raw.index.date)); day=raw[raw.index.date==dates[-1]]
+            prev=raw[raw.index.date==dates[-2]] if len(dates)>1 else None
+            complete=completed_1m(day)
+            now_et=pd.Timestamp.now(tz=ET)
+            last_raw=raw.index[-1]
+            last_completed=complete.index[-1] if not complete.empty else None
+            with st.expander(f'{sym} — Alpaca candle timing diagnostics', expanded=False):
+                st.write(f'Current server time: **{now_et.strftime("%Y-%m-%d %H:%M:%S %Z")}**')
+                st.write(f'Latest raw bar start: **{last_raw.strftime("%Y-%m-%d %H:%M:%S %Z")}**')
+                st.write(f'Raw bars in selected session: **{len(day)}** · completed bars: **{len(complete)}**')
+                if last_completed is not None:
+                    end=last_completed+pd.Timedelta(minutes=1)
+                    lag=max(0,(now_et-end).total_seconds())
+                    st.write(f'Latest completed bar: **{last_completed.strftime("%H:%M")}–{end.strftime("%H:%M")} ET** · lag since close: **{lag:.0f} seconds**')
+                    if last_completed.date()==now_et.date() and in_market_hours() and lag>120:
+                        st.warning('Latest completed candle is over 2 minutes old. Check Alpaca response, feed entitlements and network/cache.')
+                else:
+                    st.info('No completed bar yet. Check Alpaca data timestamps and the market session.')
+            if complete.empty:
+                st.info(f'{sym}: waiting for the first completed 1-minute candle.');continue
+            x=price_action_features(complete,prev,bar_minutes=1)
+            if len(x)<26:
+                st.caption(f'{sym}: chart is live with {len(x)} completed 1-minute candles; longer-window patterns are warming up (26 bars).')
+            r=x.iloc[-1]; pattern=bulkowski_intraday(x)
+            forming=_forming_pattern_context(x)
+            ws_context = weinstein_intraday_context(x)
+            p=float(r.Close);rv=float(r.RVOL20) if pd.notna(r.RVOL20) else None
+            above=p>float(r.VWAP); aligned=float(r.EMA9)>float(r.EMA20)
+            state=('Bullish alignment' if above and aligned else 'Bearish alignment' if not above and not aligned else 'Mixed / wait')
+            # Compact, wrapping metric cards avoid Streamlit metric ellipsis.
+            from html import escape
+            metrics = [
+                ('Last completed close', f'${p:,.2f}'),
+                ('Trend context', state),
+                ('1m relative volume', f'{rv:.2f}x' if rv is not None else '—'),
+                ('1m pattern proxy', pattern['name']),
+            ]
+            c = st.columns(4)
+            for column, (label, value) in zip(c, metrics):
+                with column:
+                    st.markdown(
+                        '<div class="unified-metric">'
+                        f'<div class="unified-metric-label">{escape(label)}</div>'
+                        f'<div class="unified-metric-value">{escape(value)}</div>'
+                        '</div>',
+                        unsafe_allow_html=True,
+                    )
+            # Chart first: a single clean price-action view per ETF.
+            trend_snapshot=_trend_structure_snapshot(x)
+            st.caption(f'Intraday trend structure (descriptive): **{trend_snapshot["label"]}** · {trend_snapshot["detail"]} No validated directional edge.')
+            st.markdown(f'#### {sym} | Price action (1-minute candles)')
+            fig=clean_price_chart(sym,x)
+            nison_events=_unified_nison_events(x,max_events=max_markers) if show_extra_markers else []
+            if nison_events:
+                for direction, color, symbol, name in [(1,'#059669','diamond','Nison bullish'),
+                                                        (-1,'#be123c','diamond','Nison bearish')]:
+                    chosen=[e for e in nison_events if e[2]==direction]
+                    if not chosen:continue
+                    xs=[e[0] for e in chosen]
+                    ys=[float(x.iloc[e[3]].Low)-float(x.iloc[e[3]].High-x.iloc[e[3]].Low)*.40 if direction==1
+                        else float(x.iloc[e[3]].High)+float(x.iloc[e[3]].High-x.iloc[e[3]].Low)*.40 for e in chosen]
+                    texts=[f'{e[1]} · {e[0].strftime("%H:%M")} ET (bar start)<br>'
+                           'Experimental Nison observation; not a validated trade signal' for e in chosen]
+                    fig.add_trace(go.Scatter(x=xs,y=ys,mode='markers',name=name,
+                        marker=dict(color=color,size=10,symbol=symbol,line=dict(color='white',width=1)),
+                        text=texts,hovertemplate='%{text}<extra></extra>'))
+            _overlay_chart_patterns(fig,x,show_patterns=show_patterns and show_extra_markers,max_markers=max_markers)
+            if show_classical:
+                classical_events=_classical_pattern_scan(x,step=1)
+                pattern_tracker=pattern_lifecycle(x,classical_events, min_rvol=tracker_rvol, require_alignment=tracker_align, breakout_atr=tracker_atr, costs_bps=tracker_cost, confirm_window=tracker_window)
+                continuation_events=_intraday_continuation_events(x)  # always count; toggle controls markers only
+                _overlay_classical_patterns(fig,x,classical_events,show_lines=draw_pattern_lines,lines_to_draw=line_count,show_labels=show_pattern_labels,show_markers=classical_markers,tracker=pattern_tracker)
+                if show_continuations and continuation_events:
+                    selected_continuations=_spread_session_events(continuation_events,8)
+                    fig.add_trace(go.Scatter(x=[e['time'] for e in selected_continuations],
+                        y=[e['boundary'] for e in selected_continuations],mode='markers',
+                        name='Trend continuation',marker=dict(symbol='circle-open',size=11,
+                        color=['#dc2626' if e['direction']<0 else '#059669' for e in selected_continuations],line=dict(width=2)),
+                        text=[f"{e['name']} | {e['time'].strftime('%H:%M')} ET | RVOL {e['rvol']:.2f}x" for e in selected_continuations],
+                        hovertemplate='%{text}<extra></extra>'))
+                late_events=[e for e in classical_events if e['time'].hour>=15]
+                if late_events:
+                    recent=late_events[-1]
+                    st.caption(f"After 15:00 ET: {len(late_events)} classical detections; latest {recent['name']} at {recent['time'].strftime('%H:%M')} ET ({recent['status']}).")
+                else:
+                    st.caption('No qualifying classical formations detected after 15:00 ET in available completed candles; absence of a marker is not evidence of no price structure.')
+                early_classical=sum(e['time'].hour<15 for e in classical_events)
+                st.caption(f'Classical formations: {len(classical_events)} ({early_classical} before 15:00 ET); '
+                    f'trend-continuation observations: {len(continuation_events)}. '
+                    'These are different event types; neither is a validated prediction.')
+                st.caption(f'Pattern scan: {len(x)} completed 1m bars · classical scan ' + ('ready (every completed bar)' if len(x)>=55 else f'warming up ({len(x)}/55)') + ' · continuation scan ' + ('ready' if len(x)>=35 else f'warming up ({len(x)}/35)') + '. Counts are independent of marker visibility.')
+                if classical_events:
+                    latest_classical=classical_events[-1]
+                    st.caption(f'Latest classical pattern: **{latest_classical["name"]}** — {latest_classical["status"]} at {latest_classical["time"].strftime("%H:%M")} ET; RVOL {latest_classical["rvol"]:.2f}x. Experimental 1-minute geometry, not a validated forecast.')
+                else:
+                    st.caption('No qualifying classical pattern detected in the completed bars scanned so far. Trend movement is tracked separately.')
+            if show_patterns:
+                all_events=_chart_pattern_observations(x)
+                earlier=[e for e in all_events if e[0].hour < 15 or (e[0].hour == 15 and e[0].minute < 28)]
+                st.caption(f'Structure observations this session: {len(all_events)}; before 15:28 ET: {len(earlier)}. Only up to {max_markers} markers are plotted to avoid clutter.')
+            # Pattern levels are shown in hover/panel, not as overlapping horizontal labels.
+            # Show only two projected structural levels; no invented price forecasts.
+            if len(x)>=13:
+                ph=float(x.High.iloc[-13:-1].max());pl=float(x.Low.iloc[-13:-1].min())
+                near_term_caption=f'Near-term levels: 12m resistance ${ph:.2f} | 12m support ${pl:.2f}'
+            else:
+                near_term_caption='12-minute support/resistance levels warming up.'
+            # Chart title is above the figure, never over the legend.
+            # Pattern lines and labels are visible by default; dense event markers remain optional.
+            st.plotly_chart(fig,use_container_width=True,key=f'unified_{sym}',config={'scrollZoom':True,'displaylogo':False})
+            st.caption('EMA9 orange · EMA20 blue · VWAP purple · colored pattern boundaries and labels · volume below · approximate volume profile at right')
+            st.caption(near_term_caption)
+            if show_classical:
+                render_pattern_tracker(sym,pattern_tracker)
+                render_confirmation_comparison(sym,x,classical_events,tracker_atr,tracker_rvol,tracker_cost,tracker_window)
+            with st.expander(f'{sym} — forecast summary and market context', expanded=False):
+                st.caption(f'Forming 1-minute chart pattern: **{forming["name"]}** — {forming["detail"]}')
+                st.caption(f'Weinstein intraday proxy: **{ws_context["phase"]}** — {ws_context["detail"]}')
+                try:
+                    weekly = original_weekly_stage(fetch_daily_for_weinstein(sym, 0))
+                    st.caption(f'Original weekly trend context: **{weekly["stage"]}** — {weekly["detail"]}')
+                except Exception as weekly_exc:
+                    st.caption(f'Weekly trend context unavailable: {weekly_exc}')
+                # The paired ETF is fetched only for synchronized relative-strength context.
+                try:
+                    other_sym='SPY' if sym=='QQQ' else 'QQQ'
+                    other_raw=fetch_bars_1m(other_sym,_bucket(live,int(refresh_secs)))
+                    other_day=other_raw[other_raw.index.date==dates[-1]]
+                    other_five=completed_5m(other_day)
+                    own_five=completed_5m(day)
+                    relative=relative_strength_context(own_five,other_five) if sym=='SPY' else relative_strength_context(other_five,own_five)
+                    st.caption(relative['text'])
+                except Exception as rs_exc:
+                    st.caption(f'Relative strength unavailable: {rs_exc}')
+                st.markdown('#### Unified prediction & confirmation')
+                _unified_forecast_panel(sym,x,'Bullish' if state=='Bullish alignment' else 'Bearish' if state=='Bearish alignment' else 'Mixed')
 
-st.set_page_config(page_title='QQQ Market Structure V33',layout='wide')
-st.title('QQQ | Market Structure')
-live=st.toggle('Live updates',value=True)
-refresh_secs=st.selectbox('Refresh interval (seconds)',[30,60,120],index=1)
-if st.button('Refresh data now'):
-    st.session_state['refresh_nonce']=st.session_state.get('refresh_nonce',0)+1
+            st.caption(f'1-minute pattern: {pattern["note"]}. EMA9/EMA20 are calculated on 1-minute bars; the forward model remains 5-minute based. EMA9 yellow · EMA20 blue · VWAP purple. Nison diamonds show completed-bar observations; hover for details.')
+            if show_forecast:
+                with st.expander(f'{sym} — detailed forecasts, probability reliability & model comparisons',expanded=False):
+                    render_forward(sym, price_bias=('Bullish' if state == 'Bullish alignment' else 'Bearish' if state == 'Bearish alignment' else 'Mixed'))
+            with st.expander(f'{sym} — detailed research and risk checklist',expanded=False):
+                render_decision(sym,x)
+                st.caption('Z-score / spread studies previously showed no positive net edge; excluded as trading triggers.')
+        except Exception as exc:
+            st.error(f'{sym}: dashboard could not be calculated: {exc}')
+    render_bulkowski_grade()
+    st.caption('Weinstein research updated from the accessible original Scribd text (1988), chapters 2-4 and 7-8. Weekly stage is computed from completed weekly bars; intraday phase is separately labeled a proxy. Neither is a validated 5-minute trading signal.')
+    st.caption('Chart patterns from Bulkowski were researched mainly on daily historical stocks. This intraday adaptation is not validated for SPY/QQQ. Forecasts are model estimates, not guaranteed price targets. No automated orders.')
+
+st.set_page_config(page_title="Quant Panel — SPY & QQQ", layout="wide")
+st.title("Quant Panel — SPY & QQQ")
+st.caption("Unified Aziz + Edwards–Magee + Bulkowski + original Weinstein weekly context and relative-strength research. "
+           "No validated trading signals or automatic orders.")
+
+show_forecast = st.toggle("Enable forward-direction research", value=True, help="Uses historical Alpaca bars and a chronological holdout; may take time on first load.")
+show_aziz = st.toggle("Show Aziz price-action research", value=True,
+                           help="Adds unvalidated price-action observations, no orders.")
+live = st.toggle("Live tracking (auto-refresh)", value=True,
+                 help="When on, the panel re-runs automatically at the "
+                      "interval below.")
+refresh_secs = st.number_input(
+    "Refresh every (seconds)", min_value=30, max_value=3600, value=30,
+    step=5,
+    help="How often live tracking refreshes. Alpaca bars are completed on minute boundaries; a 30-second rerun checks for new data.")
+if st.button("🔄 Refresh now", help="Fetch the latest available SPY and QQQ data, even when the market is closed."):
+    st.session_state["refresh_nonce"] = st.session_state.get("refresh_nonce", 0) + 1
+    # Clear data caches so a manual request does not reuse an old closed-market snapshot.
     fetch_bars_1m.clear()
-market_is_open=in_market_hours()
+    _forward_history.clear()
+    fetch_daily_for_weinstein.clear()
+
+market_is_open = in_market_hours()
+if not market_is_open:
+    st.caption("Market closed: automatic refresh paused. The charts remain available. "
+               "Click **Refresh now** to reload the latest available session manually.")
+
 @st.fragment(run_every=int(refresh_secs) if live and market_is_open else None)
 def _show():
+    # A fragment scheduled while open retains its old run_every until the app
+    # script reruns. Force ONE full-app rerun at the close to remove the schedule.
     if not in_market_hours() and market_is_open:
-        st.rerun(scope='app')
+        st.rerun(scope="app")
     render_consolidated()
+    st.caption(
+        f"Alpaca {str(_secrets()[2]).upper()} · 1-min charts / 5-min forecasts · "
+        f"SPY + QQQ · page refreshed {datetime.now(ET).strftime('%H:%M:%S')} "
+        f"ET (not the latest Alpaca bar time; see diagnostics) · build {BUILD_TAG} · {BUILD_HASH}")
+
 _show()
