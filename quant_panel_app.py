@@ -96,7 +96,7 @@ import streamlit as st
 
 ET = ZoneInfo("America/New_York")
 ALPACA_BASE = "https://data.alpaca.markets/v2"
-SYMBOLS = ("SPY", "QQQ")
+SYMBOLS = ("QQQ",)
 LOAD_DAYS = 7            # calendar days of 1-min bars (covers ~5 sessions)
 BAR_MIN = 5              # the graded bar size
 Z_WINDOW = 20            # bars for the rolling mean/std
@@ -736,7 +736,7 @@ def original_weekly_stage(daily: pd.DataFrame, now=None) -> dict:
 
 def relative_strength_context(spy5: pd.DataFrame, qqq5: pd.DataFrame) -> dict:
     j=pd.concat([spy5.Close.rename('SPY'),qqq5.Close.rename('QQQ')],axis=1).dropna()
-    if len(j)<13: return {'text':'Insufficient synchronized SPY/QQQ bars'}
+    if len(j)<13: return {'text':'Insufficient synchronized QQQ bars'}
     ratio=j.QQQ/j.SPY
     r3=float((ratio.iloc[-1]/ratio.iloc[-4]-1)*10000)
     r12=float((ratio.iloc[-1]/ratio.iloc[-13]-1)*10000)
@@ -744,7 +744,7 @@ def relative_strength_context(spy5: pd.DataFrame, qqq5: pd.DataFrame) -> dict:
             'text':f'QQQ/SPY relative strength: {r3:+.1f} bps over 15m; {r12:+.1f} bps over 60m. Positive means QQQ outperformed SPY; this is not a directional probability.'}
 
 # -------------------------------------------------------- forward direction research
-"""Walk-forward directional research for 5-minute SPY/QQQ bars.
+"""Walk-forward directional research for 5-minute QQQ bars.
 No orders. Probabilities are uncalibrated model estimates, with held-out diagnostics.
 Includes Edwards-Magee-inspired causal structural features.
 """
@@ -853,7 +853,7 @@ def make_features(bars, benchmark=None):
         # Steve Nison candlestick research, Chapters 3-7. Every signal is
         # timestamped at its FINAL completed candle, never retroactively.
         # Intraday windows are strictly non-overlapping candle ranges; most
-        # SPY/QQQ 5m bars overlap, so a zero is normal, not missing data.
+        # QQQ 5m bars overlap, so a zero is normal, not missing data.
         o=d.Open.astype(float); hi=d.High.astype(float); lo=d.Low.astype(float)
         rng=(hi-lo).replace(0,np.nan)
         body=(close-o).abs(); upper=hi-pd.concat([o,close],axis=1).max(axis=1)
@@ -968,7 +968,7 @@ def make_features(bars, benchmark=None):
         d['pring_roc_price_confirm'] = np.select(
             [(roc6 > 0) & (close > prior6hi), (roc6 < 0) & (close < prior6lo)],
             [1.0,-1.0], default=0.0)
-        # Relative strength feature: historical QQQ/SPY or SPY/QQQ ratio,
+        # Relative strength feature: historical QQQ/SPY or QQQ ratio,
         # causal, synchronized completed 5m bars. Do not forward-fill missing bars.
         if aligned is not None:
             bench=aligned.reindex(d.index)
@@ -1667,11 +1667,8 @@ def render_forward(sym: str, five: pd.DataFrame | None = None, price_bias: str =
                                    ci_alpha=float(ci_alpha), n_tests=int(ci_tests))
         baseline = evaluate_forward(history, cost_bps=cost, features=BASE_FEATURES)
         weinstein = evaluate_forward(history, cost_bps=cost, features=WEINSTEIN_COMBINED)
-        other_sym = 'SPY' if sym == 'QQQ' else 'QQQ'
-        other_history = _forward_history(other_sym, _bucket(live, int(refresh_secs)) // 5, days)
-        rs_model = evaluate_forward(history, cost_bps=cost,
-                                    features=WEINSTEIN_ORIGINAL_TEST,
-                                    benchmark=other_history)
+        other_history = pd.DataFrame()  # QQQ-only: no SPY data fetch
+        rs_model = {}  # no cross-symbol model in QQQ-only mode
     except Exception as exc:
         st.warning(f'Forecast research unavailable: {exc}')
         return
@@ -1718,21 +1715,6 @@ def render_forward(sym: str, five: pd.DataFrame | None = None, price_bias: str =
                          'V6 n': old.get('n_test'), 'Weinstein n': new.get('n_test')})
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
         st.caption('Different feature warmups can produce different samples; this comparison is exploratory, not a matched-sample causal test. Do not trade based on the expanded model until independently validated.')
-    with st.expander('Original Weinstein: relative-strength feature ablation', expanded=False):
-        st.caption('New experimental model adds causal 15m/60m ETF-relative-strength features to the Weinstein intraday model. It does NOT substitute intraday bars for the original 30-week stage. Forecasts above remain unchanged.')
-        rows=[]
-        for h in HORIZONS:
-            old,new=weinstein.get(h,{}),rs_model.get(h,{})
-            rows.append({'Horizon':f'{5*h}m',
-                         'Without RS accuracy':f'{old["accuracy"]:.1%}' if old.get('status')=='ok' else 'N/A',
-                         'With RS accuracy':f'{new["accuracy"]:.1%}' if new.get('status')=='ok' else 'N/A',
-                         'Without RS net bps':round(old['mean_net_bps'],2) if old.get('status')=='ok' else None,
-                         'With RS net bps':round(new['mean_net_bps'],2) if new.get('status')=='ok' else None,
-                         'Without RS Brier':round(old['brier'],3) if old.get('status')=='ok' else None,
-                         'With RS Brier':round(new['brier'],3) if new.get('status')=='ok' else None,
-                         'With RS n':new.get('n_test')})
-        st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
-        st.caption('Exploratory single chronological holdout, not rolling walk-forward; different warmups may change the evaluated sample. Positive numbers do not establish a tradable edge. Raw probabilities are uncalibrated.')
     with st.expander('Pring book-based momentum: KST, DI/ADX and price confirmation', expanded=False):
         st.caption('Source: Technical Analysis Explained, Fourth Edition, Chapters 10-12 (uploaded scan, PDF pp. 98-136). KST uses the short-term row of Table 12-2; five-minute application is experimental. The existing forecast above is unchanged.')
         try:
@@ -1774,53 +1756,6 @@ def render_forward(sym: str, five: pd.DataFrame | None = None, price_bias: str =
             st.caption('Single chronological holdout only; samples may differ due to indicator warmup. Do not interpret raw probabilities as calibrated or promote this research model to trade readiness without matched-sample, walk-forward validation and costs.')
         except Exception as exc:
             st.info(f'Pring book comparison unavailable: {exc}')
-    with st.expander('Pring full-book research — volume, relative strength and trend quality', expanded=False):
-        st.caption('Source: Technical Analysis Explained, 4th ed., Chs. 16, 22-24, 29-31. '
-                   'These are causal 5-minute adaptations. No advance/decline breadth is calculated: '
-                   'that requires constituent-level market data. The main forecasts above are unchanged.')
-        try:
-            # Both comparisons use identical feature warmup and the same benchmark;
-            # this is an ablation of the new volume/RS features, not a calibrated forecast.
-            control_features = PRING_FULL_COMBINED[:-len(PRING_FULL_FEATURES)]
-            control = evaluate_forward(history, cost_bps=cost,
-                features=control_features, benchmark=other_history)
-            expanded = evaluate_forward(history, cost_bps=cost,
-                features=PRING_FULL_COMBINED, benchmark=other_history)
-            rows=[]
-            for h in HORIZONS:
-                a,b=control.get(h,{}),expanded.get(h,{})
-                def cell(r,k,fmt):
-                    return fmt.format(r[k]) if r.get('status')=='ok' else 'N/A'
-                rows.append({'Horizon':f'{5*h}m',
-                    'Control accuracy':cell(a,'accuracy','{:.1%}'),
-                    'Full-book accuracy':cell(b,'accuracy','{:.1%}'),
-                    'Control net bps':cell(a,'mean_net_bps','{:+.2f}'),
-                    'Full-book net bps':cell(b,'mean_net_bps','{:+.2f}'),
-                    'Control Brier':cell(a,'brier','{:.3f}'),
-                    'Full-book Brier':cell(b,'brier','{:.3f}'),
-                    'Control n':a.get('n_test','N/A'),
-                    'Expanded n':b.get('n_test','N/A')})
-            st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
-            feat=make_features(history,benchmark=other_history)
-            if not feat.empty:
-                z=feat.iloc[-1]
-                cols=st.columns(3)
-                for col,name,title in zip(cols,
-                    ['pring_obv_pressure','pring_vol_trend_ratio','pring_relative_momentum'],
-                    ['OBV pressure (6 bars)','Volume trend ratio','Relative momentum vs other ETF']):
-                    v=z.get(name,np.nan)
-                    col.metric(title, f'{v:+.2f}' if pd.notna(v) else 'N/A')
-                cols=st.columns(3)
-                for col,name,title in zip(cols,
-                    ['pring_trend_volume_agreement','pring_effort_result','pring_climax_candidate'],
-                    ['Trend-volume agreement','Price progress / volume','Climax candidate']):
-                    v=z.get(name,np.nan)
-                    col.metric(title, f'{v:+.2f}' if pd.notna(v) else 'N/A')
-            st.caption('A volume climax is a warning, not a reversal prediction. '
-                       'Single chronological holdout, potentially different warmups and small samples; '
-                       'do not interpret raw probabilities as calibrated or infer a tradable edge.')
-        except Exception as exc:
-            st.info(f'Full-book Pring comparison unavailable: {exc}')
     with st.expander('Steve Nison — candlestick context and predictive feature test', expanded=False):
         st.caption('Source: Japanese Candlestick Charting Techniques, 2nd ed., Chs. 3–7. '
                    'Experimental completed-5m adaptations. The primary forecasts above remain unchanged.')
@@ -2890,6 +2825,109 @@ def clean_price_chart(sym: str, x: pd.DataFrame) -> go.Figure:
     return fig
 
 
+def v31_regime(x: pd.DataFrame) -> dict:
+    """Causal descriptive QQQ trend regime; all inputs are completed bars."""
+    if len(x) < 25:
+        return {'regime':'Warming up','detail':'Need 25 completed candles'}
+    c=x.Close.astype(float)
+    ema9=c.ewm(span=9,adjust=False).mean()
+    ema20=c.ewm(span=20,adjust=False).mean()
+    last=x.iloc[-1]
+    vwap=float(last.VWAP)
+    atr=max(float((x.High-x.Low).tail(20).median()),float(c.iloc[-1])*.00003)
+    slope=float((ema20.iloc[-1]-ema20.iloc[-6])/atr)
+    width=float((x.High.tail(20).max()-x.Low.tail(20).min())/atr)
+    if c.iloc[-1]>vwap and ema9.iloc[-1]>ema20.iloc[-1] and slope>.12:
+        regime='Trending up'
+    elif c.iloc[-1]<vwap and ema9.iloc[-1]<ema20.iloc[-1] and slope<-.12:
+        regime='Trending down'
+    elif abs(slope)<.12 and width<5:
+        regime='Range-bound'
+    else:
+        regime='Transition / mixed'
+    return {'regime':regime,'detail':f'EMA20 5m slope {slope:+.2f} ATR; 20m width {width:.1f} ATR; price {"above" if c.iloc[-1]>vwap else "below"} VWAP'}
+
+
+def v31_pattern_family(name: str) -> str:
+    if name in ('Rising wedge','Falling wedge','Double top','Double bottom',
+                'Head and shoulders','Inverse head and shoulders'):
+        return 'Reversal candidate'
+    if name in ('Bull flag','Bear flag','Cup and handle candidate'):
+        return 'Continuation candidate'
+    return 'Breakout structure'
+
+
+def v31_unique_events(tracker: pd.DataFrame, tolerance_minutes: int = 3) -> pd.DataFrame:
+    """One representative per same-direction confirmation cluster; retain raw audit separately."""
+    if tracker.empty or 'Confirmed (ET)' not in tracker:
+        return tracker.copy()
+    confirmed=tracker.dropna(subset=['Confirmed (ET)']).copy()
+    if confirmed.empty:return confirmed
+    confirmed['_ts']=pd.to_datetime(confirmed['Confirmed (ET)'])
+    confirmed=confirmed.sort_values(['_ts','Direction','Pattern'])
+    clusters=[]
+    for _,r in confirmed.iterrows():
+        match=next((c for c in clusters if c['direction']==r['Direction'] and
+                    abs((r['_ts']-c['ts']).total_seconds())<=tolerance_minutes*60),None)
+        if match is None:
+            clusters.append({'ts':r['_ts'],'direction':r['Direction'],'members':[r]})
+        else:match['members'].append(r)
+    rows=[]
+    for group in clusters:
+        members=group['members']
+        # Ranking is a descriptive priority, not a fitted predictive score.
+        ranked=sorted(members,key=lambda r:(r['Status'] not in ('Sustained','Confirmed'),
+            -(float(r['RVOL at confirmation']) if pd.notna(r['RVOL at confirmation']) else 0)))
+        r=ranked[0].drop(labels=['_ts']).to_dict()
+        r['Overlapping patterns']=', '.join(dict.fromkeys(z['Pattern'] for z in members))
+        r['Overlap count']=len(members)
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
+def v31_rank_active(detections: list, tracker: pd.DataFrame, x: pd.DataFrame):
+    """Latest active formation per direction; no hindsight outcome used for priority."""
+    if tracker.empty or not detections:return []
+    active=tracker[tracker['Status'].isin(['Forming','Confirmed','Sustained'])]
+    if active.empty:return []
+    latest=x.index[-1]
+    chosen=[]
+    for direction in ('Bullish','Bearish'):
+        candidates=active[active['Direction']==direction].copy()
+        if candidates.empty:continue
+        candidates['_dt']=pd.to_datetime(candidates['Detected (ET)'])
+        candidates=candidates.sort_values('_dt',ascending=False)
+        # Prefer fresh formations; do not call stale historical patterns active.
+        for _,r in candidates.iterrows():
+            ts=pd.Timestamp(r['Detected (ET)']).tz_localize(x.index.tz)
+            if (latest-ts).total_seconds()>45*60:continue
+            e=next((e for e in detections if e['name']==r['Pattern'] and e['time']==ts),None)
+            if e is not None:
+                chosen.append((e,r));break
+    return chosen
+
+
+def render_v31_audit(sym,x,detections,tracker,cost):
+    st.markdown('#### Pattern audit — QQQ only')
+    unique=v31_unique_events(tracker)
+    c1,c2,c3=st.columns(3)
+    c1.metric('Raw detections',len(tracker))
+    c2.metric('Unique confirmed events',len(unique))
+    c3.metric('Overlap labels removed',max(0,int(tracker['Confirmed (ET)'].notna().sum())-len(unique)) if not tracker.empty else 0)
+    if not unique.empty:
+        st.dataframe(unique.drop(columns=['Pattern ID'],errors='ignore'),hide_index=True,use_container_width=True)
+        st.download_button('Download unique breakout events CSV',unique.to_csv(index=False),
+            file_name='QQQ_v31_unique_events.csv',mime='text/csv',key=f'v31_unique_{sym}')
+    else:st.caption('No confirmed events yet; do not interpret expired formations as losses.')
+    with st.expander('All raw detections (including overlapping / expired)',expanded=False):
+        if not tracker.empty:
+            st.dataframe(tracker,hide_index=True,use_container_width=True)
+            st.download_button('Download raw pattern audit CSV',tracker.to_csv(index=False),
+                file_name='QQQ_v31_raw_patterns.csv',mime='text/csv',key=f'v31_raw_{sym}')
+    st.caption('Unique event clustering groups same-direction confirmations within 3 minutes. '
+               'Pattern statuses are descriptive; net returns assume configured costs and are not validated trading results.')
+
+
 def render_consolidated():
     st.markdown("""<style>
     .unified-metric {min-height: 104px; padding: 8px 10px; margin-bottom: 8px;}
@@ -2898,12 +2936,12 @@ def render_consolidated():
         line-height: 1.3; overflow-wrap: anywhere; white-space: normal; margin-top: 9px;}
     @media (max-width: 760px) {.unified-metric-value {font-size: 1.05rem;}}
     </style>""", unsafe_allow_html=True)
-    st.caption('SPY and QQQ price charts use completed 1-minute candles; the existing predictive models still forecast from completed 5-minute bars. Chart-pattern rules are experimental 1-minute adaptations.')
-    show_patterns=st.checkbox('Show chart-pattern markers on SPY and QQQ',value=False,key='show_chart_patterns_both')
-    max_markers=st.slider('Maximum structure markers per ETF (whole session)',5,60,15,5,key='whole_session_marker_limit')
+    st.caption('QQQ price charts use completed 1-minute candles; the existing predictive models still forecast from completed 5-minute bars. Chart-pattern rules are experimental 1-minute adaptations.')
+    show_patterns=st.checkbox('Show chart-pattern markers on QQQ',value=False,key='show_chart_patterns_both')
+    max_markers=st.slider('Maximum structure markers (whole session)',5,60,15,5,key='whole_session_marker_limit')
     show_classical=st.checkbox('Show classical forming patterns (H&S, tops/bottoms, triangles, flags, wedges, cup)',value=True,key='show_classical_patterns')
     draw_pattern_lines=st.checkbox('Draw classical pattern trendlines and necklines',value=True,key='draw_classical_lines')
-    line_count=st.slider('Number of formations with lines (recent prioritized)',1,6,4,key='classical_line_count_v25')
+    line_count=st.slider('Maximum active pattern overlays',1,2,2,key='classical_line_count_v31')
     show_pattern_labels=st.checkbox('Label classical patterns directly on chart',value=True,key='classical_pattern_labels')
     classical_markers=st.checkbox('Show classical pattern markers (optional)',value=False,key='classical_marker_details')
     show_continuations=st.checkbox('Show early trend-continuation markers',value=False,key='classical_continuations')
@@ -2971,6 +3009,8 @@ def render_consolidated():
                     )
             # Chart first: a single clean price-action view per ETF.
             trend_snapshot=_trend_structure_snapshot(x)
+            regime=v31_regime(x)
+            st.markdown(f'**Market regime: {regime["regime"]}** · {regime["detail"]}')
             st.caption(f'Intraday trend structure (descriptive): **{trend_snapshot["label"]}** · {trend_snapshot["detail"]} No validated directional edge.')
             st.markdown(f'#### {sym} | Price action (1-minute candles)')
             fig=clean_price_chart(sym,x)
@@ -2993,7 +3033,9 @@ def render_consolidated():
                 classical_events=_classical_pattern_scan(x,step=1)
                 pattern_tracker=pattern_lifecycle(x,classical_events, min_rvol=tracker_rvol, require_alignment=tracker_align, breakout_atr=tracker_atr, costs_bps=tracker_cost, confirm_window=tracker_window)
                 continuation_events=_intraday_continuation_events(x)  # always count; toggle controls markers only
-                _overlay_classical_patterns(fig,x,classical_events,show_lines=draw_pattern_lines,lines_to_draw=line_count,show_labels=show_pattern_labels,show_markers=classical_markers,tracker=pattern_tracker)
+                active_pairs=v31_rank_active(classical_events,pattern_tracker,x)
+                active_events=[e for e,r in active_pairs][:line_count]
+                _overlay_classical_patterns(fig,x,active_events,show_lines=draw_pattern_lines,lines_to_draw=line_count,show_labels=show_pattern_labels,show_markers=classical_markers,tracker=pattern_tracker)
                 if show_continuations and continuation_events:
                     selected_continuations=_spread_session_events(continuation_events,8)
                     fig.add_trace(go.Scatter(x=[e['time'] for e in selected_continuations],
@@ -3035,7 +3077,7 @@ def render_consolidated():
             st.caption('EMA9 orange · EMA20 blue · VWAP purple · colored pattern boundaries and labels · volume below · approximate volume profile at right')
             st.caption(near_term_caption)
             if show_classical:
-                render_pattern_tracker(sym,pattern_tracker)
+                render_v31_audit(sym,x,classical_events,pattern_tracker,tracker_cost)
                 render_confirmation_comparison(sym,x,classical_events,tracker_atr,tracker_rvol,tracker_cost,tracker_window)
             with st.expander(f'{sym} — forecast summary and market context', expanded=False):
                 st.caption(f'Forming 1-minute chart pattern: **{forming["name"]}** — {forming["detail"]}')
@@ -3045,17 +3087,7 @@ def render_consolidated():
                     st.caption(f'Original weekly trend context: **{weekly["stage"]}** — {weekly["detail"]}')
                 except Exception as weekly_exc:
                     st.caption(f'Weekly trend context unavailable: {weekly_exc}')
-                # The paired ETF is fetched only for synchronized relative-strength context.
-                try:
-                    other_sym='SPY' if sym=='QQQ' else 'QQQ'
-                    other_raw=fetch_bars_1m(other_sym,_bucket(live,int(refresh_secs)))
-                    other_day=other_raw[other_raw.index.date==dates[-1]]
-                    other_five=completed_5m(other_day)
-                    own_five=completed_5m(day)
-                    relative=relative_strength_context(own_five,other_five) if sym=='SPY' else relative_strength_context(other_five,own_five)
-                    st.caption(relative['text'])
-                except Exception as rs_exc:
-                    st.caption(f'Relative strength unavailable: {rs_exc}')
+                st.caption('Cross-ETF relative strength disabled: QQQ-only mode avoids SPY requests.')
                 st.markdown('#### Unified prediction & confirmation')
                 _unified_forecast_panel(sym,x,'Bullish' if state=='Bullish alignment' else 'Bearish' if state=='Bearish alignment' else 'Mixed')
 
@@ -3070,10 +3102,10 @@ def render_consolidated():
             st.error(f'{sym}: dashboard could not be calculated: {exc}')
     render_bulkowski_grade()
     st.caption('Weinstein research updated from the accessible original Scribd text (1988), chapters 2-4 and 7-8. Weekly stage is computed from completed weekly bars; intraday phase is separately labeled a proxy. Neither is a validated 5-minute trading signal.')
-    st.caption('Chart patterns from Bulkowski were researched mainly on daily historical stocks. This intraday adaptation is not validated for SPY/QQQ. Forecasts are model estimates, not guaranteed price targets. No automated orders.')
+    st.caption('Chart patterns from Bulkowski were researched mainly on daily historical stocks. This intraday adaptation is not validated for QQQ. Forecasts are model estimates, not guaranteed price targets. No automated orders.')
 
-st.set_page_config(page_title="Quant Panel — SPY & QQQ", layout="wide")
-st.title("Quant Panel — SPY & QQQ")
+st.set_page_config(page_title="Quant Panel — QQQ V31", layout="wide")
+st.title("Quant Panel — QQQ V31")
 st.caption("Unified Aziz + Edwards–Magee + Bulkowski + original Weinstein weekly context and relative-strength research. "
            "No validated trading signals or automatic orders.")
 
@@ -3087,7 +3119,7 @@ refresh_secs = st.number_input(
     "Refresh every (seconds)", min_value=30, max_value=3600, value=30,
     step=5,
     help="How often live tracking refreshes. Alpaca bars are completed on minute boundaries; a 30-second rerun checks for new data.")
-if st.button("🔄 Refresh now", help="Fetch the latest available SPY and QQQ data, even when the market is closed."):
+if st.button("🔄 Refresh now", help="Fetch the latest available QQQ data, even when the market is closed."):
     st.session_state["refresh_nonce"] = st.session_state.get("refresh_nonce", 0) + 1
     # Clear data caches so a manual request does not reuse an old closed-market snapshot.
     fetch_bars_1m.clear()
@@ -3108,7 +3140,7 @@ def _show():
     render_consolidated()
     st.caption(
         f"Alpaca {str(_secrets()[2]).upper()} · 1-min charts / 5-min forecasts · "
-        f"SPY + QQQ · page refreshed {datetime.now(ET).strftime('%H:%M:%S')} "
+        f"QQQ only · page refreshed {datetime.now(ET).strftime('%H:%M:%S')} "
         f"ET (not the latest Alpaca bar time; see diagnostics) · build {BUILD_TAG} · {BUILD_HASH}")
 
 _show()
