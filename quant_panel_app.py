@@ -1,8 +1,8 @@
-"""QQQ Market Structure V33.1 — QQQ ONLY.
-Cleaned from the user's deployed V33. Removes legacy unused cross-symbol,
-forecast, pattern, and research panels. No trade recommendations.
+"""Single-symbol Market Structure V34. One selected US-listed stock/ETF at a time.
+Descriptive market observations only; no validated trade signals.
 """
 import os
+import re
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -15,7 +15,7 @@ import streamlit as st
 
 ET = ZoneInfo("America/New_York")
 ALPACA_BASE = "https://data.alpaca.markets/v2"
-SYMBOL = "QQQ"
+DEFAULT_SYMBOL = "QQQ"
 LOAD_DAYS = 7
 
 def _secrets() -> tuple[str, str, str]:
@@ -57,6 +57,7 @@ def _bucket(live: bool, refresh_secs: int) -> int:
     return base + nonce
 
 
+@st.cache_data(show_spinner=False, ttl=20, max_entries=8)
 def fetch_bars_1m(symbol: str, bucket: int = 0,
                   days: int = LOAD_DAYS) -> pd.DataFrame:
     """Last `days` calendar days of 1-minute bars, regular hours only
@@ -344,18 +345,18 @@ def v33_events(x, cost_bps=4.0, cooldown=12, min_break_atr=0.20):
     return pd.DataFrame(rows,columns=cols)
 
 
-def render_qqq():
+def render_symbol(symbol: str):
     try:
-        raw = fetch_bars_1m(SYMBOL, _bucket(live, int(refresh_secs)))
+        raw = fetch_bars_1m(symbol, _bucket(live, int(refresh_secs)))
         if raw.empty:
-            st.error("QQQ bars unavailable. Check Alpaca credentials and feed.")
+            st.error(f"No {symbol} bars available. Check the ticker, Alpaca feed, or market-data access.")
             return
         dates = sorted(set(raw.index.date))
         day = raw[raw.index.date == dates[-1]]
         prev = raw[raw.index.date == dates[-2]] if len(dates) > 1 else None
         complete = completed_1m(day)
         if complete.empty:
-            st.info("Waiting for the first completed QQQ candle.")
+            st.info(f"Waiting for the first completed {symbol} candle.")
             return
         x = price_action_features(complete, prev, bar_minutes=1)
         state = v33_market_state(x)
@@ -363,36 +364,62 @@ def render_qqq():
         bar_end = x.index[-1] + pd.Timedelta(minutes=1)
         now = pd.Timestamp.now(tz=ET)
         if bar_end.date() == now.date() and in_market_hours(now) and (now-bar_end).total_seconds() > 120:
-            st.warning(f"QQQ data delayed: last completed candle ended {bar_end:%H:%M} ET.")
+            st.warning(f"{symbol} data delayed: last completed candle ended {bar_end:%H:%M} ET.")
         a,b,c,d = st.columns(4)
-        a.metric("QQQ", f"${float(last.Close):.2f}")
+        a.metric(symbol, f"${float(last.Close):.2f}")
         b.metric("Market state", state['state'])
         c.metric("Price vs VWAP", "ABOVE" if last.Close > last.VWAP else "BELOW")
         d.metric("Last completed", bar_end.strftime('%H:%M ET'))
-        st.plotly_chart(clean_price_chart(SYMBOL,x), use_container_width=True,
-                        key="qqq_chart", config={"scrollZoom":True,"displaylogo":False})
+        st.plotly_chart(clean_price_chart(symbol,x), use_container_width=True,
+                        key=f"chart_{symbol}", config={"scrollZoom":True,"displaylogo":False})
         with st.expander("Event detection settings", expanded=False):
             cost=st.number_input("Assumed round-trip cost (bps)",0.0,30.0,4.0,0.5,key="qqq_cost")
             cooldown=st.slider("Minimum minutes between events",5,30,12,key="qqq_cooldown")
             buffer=st.slider("Breakout distance (ATR multiple)",0.0,0.8,0.20,0.05,key="qqq_buffer")
+        # Chart accuracy: expose timestamp and indicator values from the latest CLOSED bar.
+        with st.expander("Chart accuracy checks", expanded=False):
+            st.write(f"Source: Alpaca 1-minute regular-session bars | Last closed: {bar_end:%Y-%m-%d %H:%M} ET")
+            st.write(f"EMA9 ${last.EMA9:.3f} | EMA20 ${last.EMA20:.3f} | VWAP ${last.VWAP:.3f}")
+            st.caption("VWAP uses typical price (H+L+C)/3 weighted by each bar's volume; it is an approximation, not trade-level VWAP. Prices may differ across data feeds.")
+        # Trend detection: market state and its supporting evidence remain separate from signals.
+        st.caption(f"Trend context: {state['detail']}")
         events=v33_events(x,cost,cooldown,buffer)
-        st.subheader("QQQ directional events")
+        st.subheader(f"{symbol} directional events")
         if events.empty:
             st.write("No qualifying structural event yet.")
         else:
             recent=events.iloc[::-1].head(12)
             st.dataframe(recent,hide_index=True,use_container_width=True,
                          height=min(480,55+len(recent)*36))
-            st.download_button("Export QQQ events",events.to_csv(index=False).encode('utf-8'),
-                               'QQQ_events.csv','text/csv',key='qqq_export')
+            st.download_button(f"Export {symbol} events",events.to_csv(index=False).encode('utf-8'),
+                               f'{symbol}_events.csv','text/csv',key=f'export_{symbol}')
+            # Score only events with a full same-session forward horizon.
+            with st.expander("Signal quality — observed forward outcomes", expanded=False):
+                cols=st.columns(3)
+                for col, minutes in zip(cols,(5,10,15)):
+                    vals=pd.to_numeric(events[f'{minutes}m bps'],errors='coerce').dropna()
+                    if len(vals):
+                        col.metric(f'{minutes}m positive direction',f'{(vals>0).mean():.0%}')
+                        col.caption(f'{len(vals)} observations | mean {vals.mean():+.1f} bps gross')
+                    else:
+                        col.metric(f'{minutes}m positive direction','N/A')
+                scored=pd.to_numeric(events['Net 15m bps'],errors='coerce').dropna()
+                if len(scored):
+                    st.write(f"15m hypothetical net after {cost:.1f} bps cost: mean {scored.mean():+.1f} bps; positive {(scored>0).mean():.0%} (n={len(scored)}).")
+                st.caption("These events can overlap and are not independent trades. Returns assume fills at the signal close and are not validated performance. Historical data is reconstructed, not a live event ledger.")
     except Exception as exc:
-        st.error(f"QQQ dashboard error: {exc}")
+        st.error(f"{symbol} dashboard error: {exc}")
 
-st.set_page_config(page_title="QQQ Market Structure",layout="wide")
-st.title("QQQ | Market Structure")
+st.set_page_config(page_title="Stock Market Structure V34",layout="wide")
+st.title("Stock | Market Structure")
+symbol_input = st.text_input("US-listed stock or ETF ticker", value=DEFAULT_SYMBOL, max_chars=16,
+                             help="Enter one ticker, e.g. QQQ, AAPL, NVDA, MSFT, BRK.B").strip().upper()
+valid_symbol = bool(re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,14}", symbol_input))
+if not valid_symbol:
+    st.error("Enter one valid US-listed ticker symbol (letters, numbers, dot or hyphen).")
 live=st.toggle("Live updates",value=True)
 refresh_secs=st.selectbox("Refresh interval (seconds)",[30,60,120],index=1)
-if st.button("Refresh QQQ now"):
+if st.button("Refresh selected symbol now", disabled=not valid_symbol):
     st.session_state['refresh_nonce']=st.session_state.get('refresh_nonce',0)+1
     fetch_bars_1m.clear()
 market_is_open=in_market_hours()
@@ -400,5 +427,6 @@ market_is_open=in_market_hours()
 def _show():
     if market_is_open and not in_market_hours():
         st.rerun(scope='app')
-    render_qqq()
+    if valid_symbol:
+        render_symbol(symbol_input)
 _show()
