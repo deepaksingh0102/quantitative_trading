@@ -2416,7 +2416,8 @@ PATTERN_SUSTAIN_BARS = 3
 
 def pattern_lifecycle(x: pd.DataFrame, detections: list[dict],
                       min_rvol: float = 1.2, require_alignment: bool = True,
-                      breakout_atr: float = 0.15, costs_bps: float = 4.0) -> pd.DataFrame:
+                      breakout_atr: float = 0.15, costs_bps: float = 4.0,
+                      confirm_window: int = 15) -> pd.DataFrame:
     """Causal, fixed-boundary research lifecycle; no orders or trade advice.
 
     Formation snapshots are clustered by type and nearby time, keeping the
@@ -2456,7 +2457,7 @@ def pattern_lifecycle(x: pd.DataFrame, detections: list[dict],
         while same_end+1<len(idx) and idx[same_end+1].date()==day:
             same_end+=1
         monitoring_end=min(i+PATTERN_MAX_AGE,same_end)
-        confirmation_end=min(i+PATTERN_CONFIRM_WINDOW,monitoring_end)
+        confirmation_end=min(i+int(confirm_window),monitoring_end)
         atr=max(float(np.median(high[max(0,i-20):i+1]-low[max(0,i-20):i+1])),
                 boundary*0.00003)
         threshold=breakout_atr*atr
@@ -2474,7 +2475,7 @@ def pattern_lifecycle(x: pd.DataFrame, detections: list[dict],
             aligned=(close[j]>vwap[j] and ema9[j]>ema20[j]) if direction==1 else (close[j]<vwap[j] and ema9[j]<ema20[j])
             alignment='Aligned' if aligned else 'Not aligned'
             if (not np.isfinite(rv) or rv<min_rvol) or (require_alignment and not aligned):
-                quality='Rejected: weak volume or trend alignment'
+                quality=('Rejected: ' + ', '.join(([f'RVOL {rv:.2f} below {min_rvol:.2f}' if np.isfinite(rv) else 'RVOL unavailable'] if not np.isfinite(rv) or rv<min_rvol else []) + (['EMA/VWAP conflict'] if require_alignment and not aligned else [])))
                 continue
             confirm=j; status='Confirmed'; quality='Filters passed'
             outcome='Monitoring follow-through'; break
@@ -2493,9 +2494,9 @@ def pattern_lifecycle(x: pd.DataFrame, detections: list[dict],
         session_over=historical or (day==now.date() and
                       (not in_market_hours(now)) and now.hour>=16)
         expired=(same_end>=i+PATTERN_MAX_AGE or session_over)
-        if confirm is None and (confirmation_end==i+PATTERN_CONFIRM_WINDOW or session_over):
+        if confirm is None and (confirmation_end==i+int(confirm_window) or session_over):
             status='Expired'; finished=confirmation_end
-            outcome='No qualified new crossing within 15m'
+            outcome=f'No qualified crossing within {confirm_window}m; {quality}'
         elif confirm is not None and status=='Confirmed' and expired:
             status='Expired'; finished=monitoring_end
             outcome='Confirmed without sustained follow-through'
@@ -2531,6 +2532,85 @@ def pattern_lifecycle(x: pd.DataFrame, detections: list[dict],
           'Net 15m bps':round(net,2) if np.isfinite(net) else np.nan,
           'Confirmation quality':quality})
     return pd.DataFrame(rows,columns=columns)
+
+
+def trend_first_events(x: pd.DataFrame, threshold_atr: float = 0.30, hold: int = 3) -> pd.DataFrame:
+    """Independent trend transitions using only closed candles; no pattern geometry.
+
+    Returns directional observations, not simulated trades. A fresh transition
+    requires price/EMA/VWAP alignment, EMA slope and a prior-range break.
+    """
+    cols=['Time (ET)','Direction','Close','RVOL','5m return %','10m return %',
+          '15m return %','MFE 15m %','MAE 15m %','Reason']
+    if len(x)<25:return pd.DataFrame(columns=cols)
+    c=x.Close.to_numpy(float); h=x.High.to_numpy(float); l=x.Low.to_numpy(float)
+    v=x.Volume.to_numpy(float)
+    e9=pd.Series(c).ewm(span=9,adjust=False).mean().to_numpy()
+    e20=pd.Series(c).ewm(span=20,adjust=False).mean().to_numpy()
+    tp=(h+l+c)/3; vw=np.cumsum(tp*v)/np.maximum(np.cumsum(v),1)
+    rows=[]; last_side=0; last_event=-100
+    for i in range(22,len(x)):
+        atr=max(float(np.median(h[i-20:i]-l[i-20:i])),c[i]*.00003)
+        side=1 if c[i]>vw[i] and e9[i]>e20[i] and e9[i]>e9[i-3] else (-1 if c[i]<vw[i] and e9[i]<e20[i] and e9[i]<e9[i-3] else 0)
+        if side==0:
+            last_side=0
+            continue
+        level=max(h[i-6:i]) if side==1 else min(l[i-6:i])
+        if side*(c[i]-level)<threshold_atr*atr or i-last_event<max(hold,10) or side==last_side:
+            continue
+        last_side=side;last_event=i
+        rv=v[i]/np.mean(v[i-20:i]) if np.mean(v[i-20:i])>0 else np.nan
+        ret={k:(side*(c[i+k]/c[i]-1)*100 if i+k<len(x) and x.index[i+k].date()==x.index[i].date() else np.nan) for k in (5,10,15)}
+        end=min(i+15,len(x)-1)
+        favorable=(max(h[i:end+1])/c[i]-1)*100 if side==1 else (1-min(l[i:end+1])/c[i])*100
+        adverse=(min(l[i:end+1])/c[i]-1)*100 if side==1 else (1-max(h[i:end+1])/c[i])*100
+        rows.append({'Time (ET)':x.index[i].strftime('%Y-%m-%d %H:%M'),
+          'Direction':'Bullish' if side==1 else 'Bearish','Close':round(c[i],3),
+          'RVOL':round(rv,2) if np.isfinite(rv) else np.nan,
+          **{f'{k}m return %':round(ret[k],3) if np.isfinite(ret[k]) else np.nan for k in (5,10,15)},
+          'MFE 15m %':round(favorable,3),'MAE 15m %':round(adverse,3),
+          'Reason':'EMA9/20 + VWAP + EMA slope + prior 6-bar range break'})
+    return pd.DataFrame(rows,columns=cols)
+
+
+def render_confirmation_comparison(sym, x, detections, atr, rvol, cost, window):
+    st.markdown(f'#### {sym} | Early vs Balanced vs Strict (same detections)')
+    specs=[('Early',0.0,False),('Balanced',0.0,True),('Strict',rvol,True)]
+    summaries=[]; all_rows=[]
+    for name,rv,align in specs:
+        result=pattern_lifecycle(x,detections,min_rvol=rv,require_alignment=align,
+            breakout_atr=atr,costs_bps=cost,confirm_window=window)
+        if result.empty:continue
+        result.insert(0,'Model',name)
+        all_rows.append(result)
+        confirmed=result['Confirmed (ET)'].notna()
+        measured=result.loc[confirmed,'Net 15m bps'].dropna()
+        summaries.append({'Model':name,'Detections':len(result),
+          'Confirmed':int(confirmed.sum()),'Sustained':int(result['Sustained (ET)'].notna().sum()),
+          'Failed':int((result.Status=='Failed').sum()),
+          'Mean net 15m bps':round(float(measured.mean()),2) if len(measured) else np.nan,
+          '15m outcomes available':len(measured)})
+    if summaries:st.dataframe(pd.DataFrame(summaries),hide_index=True,use_container_width=True)
+    if all_rows:
+        joined=pd.concat(all_rows,ignore_index=True)
+        with st.expander('Side-by-side detection outcomes and rejection reasons',expanded=False):
+            st.dataframe(joined[['Model','Pattern','Detected (ET)','Status','Confirmed (ET)',
+                'Confirmation quality','Outcome','5m return %','10m return %','15m return %']],
+                hide_index=True,use_container_width=True)
+            st.download_button('Download comparison CSV',joined.to_csv(index=False),
+                file_name=f'{sym}_confirmation_comparison.csv',mime='text/csv',key=f'compare_csv_{sym}')
+    st.caption('Same detections; stricter models add EMA/VWAP and RVOL requirements. '
+               'Results overlap and are not independent or out-of-sample. '
+               'No confirmed pattern is not equivalent to a losing trade.')
+    trend=trend_first_events(x)
+    st.markdown(f'#### {sym} | Independent trend-first observations')
+    if trend.empty:st.info('No trend-first range transitions detected in available candles.')
+    else:
+        st.dataframe(trend.iloc[::-1],hide_index=True,use_container_width=True)
+        st.download_button('Download trend observations',trend.to_csv(index=False),
+            file_name=f'{sym}_trend_observations.csv',mime='text/csv',key=f'trend_csv_{sym}')
+    st.caption('Trend observations do not depend on classical pattern names. '
+               'This is a separate benchmark for missed moves, not a proven entry system.')
 
 
 def render_pattern_tracker(sym: str, tracker: pd.DataFrame):
@@ -2835,7 +2915,8 @@ def render_consolidated():
         tracker_align=st.checkbox('Require EMA9/EMA20 and VWAP alignment',value=True,key='tracker_align_v29')
         tracker_atr=st.slider('Breakout distance (ATR)',0.0,0.8,0.15,0.05,key='tracker_atr_v29')
         tracker_cost=st.number_input('Round-trip costs (bps)',0.0,30.0,4.0,0.5,key='tracker_cost_v29')
-    st.caption('Pattern confirmation uses a NEW crossing after detection, within 15 completed 1m bars. Filters are experimental, not validated.')
+        tracker_window=st.slider('Confirmation timeout (minutes)',5,30,15,5,key='tracker_window_v30')
+    st.caption('Pattern confirmation uses a NEW crossing after detection, within the configured number of completed 1m bars. Filters are experimental, not validated.')
     for sym in SYMBOLS:
         st.markdown(f'### {sym} — unified market view')
         try:
@@ -2910,7 +2991,7 @@ def render_consolidated():
             _overlay_chart_patterns(fig,x,show_patterns=show_patterns and show_extra_markers,max_markers=max_markers)
             if show_classical:
                 classical_events=_classical_pattern_scan(x,step=1)
-                pattern_tracker=pattern_lifecycle(x,classical_events, min_rvol=tracker_rvol, require_alignment=tracker_align, breakout_atr=tracker_atr, costs_bps=tracker_cost)
+                pattern_tracker=pattern_lifecycle(x,classical_events, min_rvol=tracker_rvol, require_alignment=tracker_align, breakout_atr=tracker_atr, costs_bps=tracker_cost, confirm_window=tracker_window)
                 continuation_events=_intraday_continuation_events(x)  # always count; toggle controls markers only
                 _overlay_classical_patterns(fig,x,classical_events,show_lines=draw_pattern_lines,lines_to_draw=line_count,show_labels=show_pattern_labels,show_markers=classical_markers,tracker=pattern_tracker)
                 if show_continuations and continuation_events:
@@ -2955,6 +3036,7 @@ def render_consolidated():
             st.caption(near_term_caption)
             if show_classical:
                 render_pattern_tracker(sym,pattern_tracker)
+                render_confirmation_comparison(sym,x,classical_events,tracker_atr,tracker_rvol,tracker_cost,tracker_window)
             with st.expander(f'{sym} — forecast summary and market context', expanded=False):
                 st.caption(f'Forming 1-minute chart pattern: **{forming["name"]}** — {forming["detail"]}')
                 st.caption(f'Weinstein intraday proxy: **{ws_context["phase"]}** — {ws_context["detail"]}')
