@@ -2928,6 +2928,122 @@ def render_v31_audit(sym,x,detections,tracker,cost):
                'Pattern statuses are descriptive; net returns assume configured costs and are not validated trading results.')
 
 
+
+# -------------------------- V32: causal QQQ directional-event research
+# All decisions are evaluated at the close of a completed one-minute candle.
+def v32_directional_events(x, cost_bps=4.0, cooldown=5):
+    """Independent trend/breakout/continuation/reversal observations.
+
+    No forward data are consulted for detection; forward results are calculated
+    only once the entire requested horizon is present in the same session.
+    """
+    cols=['Time (ET)','Event','Direction','Price','Evidence','RVOL',
+          '5m bps','10m bps','15m bps','MFE 15m bps','MAE 15m bps',
+          'Net 15m bps','Status']
+    if len(x)<23:
+        return pd.DataFrame(columns=cols)
+    d=x.sort_index()
+    close=d.Close.to_numpy(dtype=float)
+    high=d.High.to_numpy(dtype=float)
+    low=d.Low.to_numpy(dtype=float)
+    e9=d.EMA9.to_numpy(dtype=float)
+    e20=d.EMA20.to_numpy(dtype=float)
+    vwap=d.VWAP.to_numpy(dtype=float)
+    vol=d.RVOL20.to_numpy(dtype=float)
+    rows=[]; last_seen={}
+    for i in range(21,len(d)):
+        # Rolling levels exclude the candle being evaluated.
+        prior_hi=float(np.max(high[i-12:i]))
+        prior_lo=float(np.min(low[i-12:i]))
+        prev_hi=float(np.max(high[i-13:i-1]))
+        prev_lo=float(np.min(low[i-13:i-1]))
+        bull=close[i]>vwap[i] and e9[i]>e20[i]
+        bear=close[i]<vwap[i] and e9[i]<e20[i]
+        prev_bull=close[i-1]>vwap[i-1] and e9[i-1]>e20[i-1]
+        prev_bear=close[i-1]<vwap[i-1] and e9[i-1]<e20[i-1]
+        candidates=[]
+        if bull and not prev_bull:
+            candidates.append(('Trend transition',1,'Price above VWAP; EMA9 above EMA20'))
+        if bear and not prev_bear:
+            candidates.append(('Trend transition',-1,'Price below VWAP; EMA9 below EMA20'))
+        if close[i]>prior_hi and close[i-1]<=prev_hi:
+            candidates.append(('12-bar breakout',1,f'Close above prior 12-bar high {prior_hi:.2f}'))
+        if close[i]<prior_lo and close[i-1]>=prev_lo:
+            candidates.append(('12-bar breakout',-1,f'Close below prior 12-bar low {prior_lo:.2f}'))
+        if pd.notna(d.ORHigh.iloc[i]) and pd.notna(d.ORHigh.iloc[i-1]):
+            oh=float(d.ORHigh.iloc[i]); ol=float(d.ORLow.iloc[i])
+            if close[i]>oh and close[i-1]<=oh:
+                candidates.append(('Opening range breakout',1,f'Close above OR high {oh:.2f}'))
+            if close[i]<ol and close[i-1]>=ol:
+                candidates.append(('Opening range breakout',-1,f'Close below OR low {ol:.2f}'))
+        # Follow-through after a prior 12-bar breakout, not a new geometry label.
+        if i>=24:
+            if bull and close[i]>close[i-3] and np.min(close[i-2:i+1])>e20[i] and close[i]>prior_hi:
+                candidates.append(('Continuation',1,'Above EMA20; 3-bar progress; prior high exceeded'))
+            if bear and close[i]<close[i-3] and np.max(close[i-2:i+1])<e20[i] and close[i]<prior_lo:
+                candidates.append(('Continuation',-1,'Below EMA20; 3-bar progress; prior low broken'))
+        # Warning is not a reversal prediction; flag loss of short-term momentum.
+        if e9[i]<e9[i-1] and e9[i-1]>=e9[i-2] and close[i]<e9[i] and close[i-1]>vwap[i-1]:
+            candidates.append(('Momentum warning',-1,'EMA9 turns down; close below EMA9'))
+        if e9[i]>e9[i-1] and e9[i-1]<=e9[i-2] and close[i]>e9[i] and close[i-1]<vwap[i-1]:
+            candidates.append(('Momentum warning',1,'EMA9 turns up; close above EMA9'))
+        for name,sign,evidence in candidates:
+            key=(name,sign)
+            if i-last_seen.get(key,-1000)<cooldown:
+                continue
+            last_seen[key]=i
+            row={'Time (ET)':d.index[i].strftime('%Y-%m-%d %H:%M'),
+                 'Event':name,'Direction':'Bullish' if sign>0 else 'Bearish',
+                 'Price':round(close[i],4),'Evidence':evidence,
+                 'RVOL':round(vol[i],2) if np.isfinite(vol[i]) else np.nan}
+            for minutes in (5,10,15):
+                j=i+minutes
+                available=j<len(d) and d.index[j].date()==d.index[i].date() and (d.index[j]-d.index[i])==pd.Timedelta(minutes=minutes)
+                row[f'{minutes}m bps']=round(sign*(close[j]/close[i]-1)*10000,2) if available else np.nan
+            end=i+15
+            available=end<len(d) and d.index[end].date()==d.index[i].date() and (d.index[end]-d.index[i])==pd.Timedelta(minutes=15)
+            if available:
+                favorable=sign*(high[i+1:end+1]/close[i]-1)*10000 if sign>0 else sign*(low[i+1:end+1]/close[i]-1)*10000
+                adverse=sign*(low[i+1:end+1]/close[i]-1)*10000 if sign>0 else sign*(high[i+1:end+1]/close[i]-1)*10000
+                row['MFE 15m bps']=round(max(0,float(np.max(favorable))),2)
+                row['MAE 15m bps']=round(min(0,float(np.min(adverse))),2)
+                row['Net 15m bps']=round(row['15m bps']-cost_bps,2)
+                row['Status']='Evaluated'
+            else:
+                row['MFE 15m bps']=np.nan;row['MAE 15m bps']=np.nan
+                row['Net 15m bps']=np.nan;row['Status']='Pending 15m / session ended'
+            rows.append(row)
+    return pd.DataFrame(rows,columns=cols)
+
+
+def render_v32_timeline(x):
+    st.markdown('#### QQQ | Directional event timeline (completed 1m candles)')
+    a,b=st.columns(2)
+    with a:
+        cost=st.number_input('V32 assumed round-trip cost (bps)',min_value=0.0,max_value=30.0,value=4.0,step=0.5,key='v32_cost')
+    with b:
+        cooldown=st.slider('Minimum separation of same-type events (minutes)',3,20,5,key='v32_cooldown')
+    events=v32_directional_events(x,cost_bps=cost,cooldown=cooldown)
+    if events.empty:
+        st.info('No directional events yet. Requires 23 completed 1-minute candles.')
+        return
+    latest=events.iloc[-1]
+    evaluated=events[events['Status']=='Evaluated']
+    c1,c2,c3=st.columns(3)
+    c1.metric('Events detected',str(len(events)))
+    c2.metric('15m outcomes available',str(len(evaluated)))
+    c3.metric('Latest observation',latest['Event'])
+    st.dataframe(events.iloc[::-1],hide_index=True,use_container_width=True,height=360)
+    st.download_button('Download QQQ directional events CSV',events.to_csv(index=False).encode('utf-8'),
+                       file_name='QQQ_directional_events_v32.csv',mime='text/csv',key='v32_events_download')
+    if not evaluated.empty:
+        summary=evaluated.groupby(['Event','Direction']).agg(
+            observations=('Net 15m bps','size'),mean_net_bps=('Net 15m bps','mean'),
+            mean_mfe_bps=('MFE 15m bps','mean'),mean_mae_bps=('MAE 15m bps','mean')).reset_index()
+        with st.expander('Directional event outcomes by category',expanded=False):
+            st.dataframe(summary,hide_index=True,use_container_width=True)
+    st.caption('Research observations only, not trade signals. The timeline is reconstructed from available completed candles; it is not a persistent real-time alert ledger. Events overlap and are not independent. Costs are hypothetical.')
+
 def render_consolidated():
     st.markdown("""<style>
     .unified-metric {min-height: 104px; padding: 8px 10px; margin-bottom: 8px;}
@@ -3076,6 +3192,7 @@ def render_consolidated():
             st.plotly_chart(fig,use_container_width=True,key=f'unified_{sym}',config={'scrollZoom':True,'displaylogo':False})
             st.caption('EMA9 orange · EMA20 blue · VWAP purple · colored pattern boundaries and labels · volume below · approximate volume profile at right')
             st.caption(near_term_caption)
+            render_v32_timeline(x)
             if show_classical:
                 render_v31_audit(sym,x,classical_events,pattern_tracker,tracker_cost)
                 render_confirmation_comparison(sym,x,classical_events,tracker_atr,tracker_rvol,tracker_cost,tracker_window)
@@ -3104,8 +3221,8 @@ def render_consolidated():
     st.caption('Weinstein research updated from the accessible original Scribd text (1988), chapters 2-4 and 7-8. Weekly stage is computed from completed weekly bars; intraday phase is separately labeled a proxy. Neither is a validated 5-minute trading signal.')
     st.caption('Chart patterns from Bulkowski were researched mainly on daily historical stocks. This intraday adaptation is not validated for QQQ. Forecasts are model estimates, not guaranteed price targets. No automated orders.')
 
-st.set_page_config(page_title="Quant Panel — QQQ V31", layout="wide")
-st.title("Quant Panel — QQQ V31")
+st.set_page_config(page_title="Quant Panel — QQQ V32", layout="wide")
+st.title("Quant Panel — QQQ V32")
 st.caption("Unified Aziz + Edwards–Magee + Bulkowski + original Weinstein weekly context and relative-strength research. "
            "No validated trading signals or automatic orders.")
 
