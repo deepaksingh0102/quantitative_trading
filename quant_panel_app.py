@@ -1,4 +1,4 @@
-"""Single-symbol Market Structure V36.1. One selected US-listed stock/ETF at a time.
+"""Single-symbol Market Structure V36.2. One selected US-listed stock/ETF at a time.
 Descriptive market observations only; no validated trade signals.
 """
 import os
@@ -379,6 +379,49 @@ def gap_research(parts):
     return (pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()), metrics
 
 
+def pattern_overlays(parts, minutes):
+    """Replay completed windows; retain first detection of overlapping same-type geometry."""
+    rows=[]
+    for part in parts:
+        bars=part[['Open','High','Low','Close','Volume']]
+        if minutes==5: bars=complete_five(bars)
+        tr=pd.concat([bars.High-bars.Low,(bars.High-bars.Close.shift()).abs(),(bars.Low-bars.Close.shift()).abs()],axis=1).max(axis=1).rolling(14).mean()
+        last={}
+        for i in range(13,len(bars)):
+            w=bars.iloc[i-11:i+1]; a=w.to_numpy(); h,l=a[:,1],a[:,2]
+            ph=np.where((h[1:-1]>h[:-2])&(h[1:-1]>=h[2:]))[0]+1
+            pl=np.where((l[1:-1]<l[:-2])&(l[1:-1]<=l[2:]))[0]+1
+            for name,d in geometry(a,tr.iloc[i]):
+                if i-last.get(name,-100)<12: continue
+                last[name]=i; lines=[]
+                if name in ('bull_flag','bear_flag'):
+                    for v in (h,l):
+                        xx=np.arange(5,12); m,b=fit(xx,v[5:]); lines.append((5,11,m*5+b,m*11+b))
+                elif name in ('double_top','double_bottom','head_shoulders','inverse_head_shoulders'):
+                    piv=ph if d==-1 else pl; v=h if d==-1 else l; opp=l if d==-1 else h
+                    pp=piv[-(3 if 'shoulders' in name else 2):]
+                    for j,k in zip(pp[:-1],pp[1:]): lines.append((j,k,v[j],v[k]))
+                    valleys=[j+int(np.argmin(opp[j:k+1]) if d==-1 else np.argmax(opp[j:k+1])) for j,k in zip(pp[:-1],pp[1:])]
+                    if len(valleys)==1:
+                        j=valleys[0]; lines.append((int(pp[0]),11,opp[j],opp[j]))
+                    else:
+                        j,k=valleys; m=(opp[k]-opp[j])/(k-j); lines.append((j,11,opp[j],opp[j]+m*(11-j)))
+                else:
+                    for piv,v in ((ph,h),(pl,l)):
+                        m,b=fit(piv,v[piv]); lines.append((0,11,b,m*11+b))
+                rows.append(dict(name=name,side=d,minutes=minutes,detected=w.index[-1]+pd.Timedelta(minutes=minutes),anchor=w.index[-1],price=float(w.Close.iloc[-1]),lines=[(w.index[j],w.index[k],float(y),float(z)) for j,k,y,z in lines]))
+    return rows
+
+
+def draw_patterns(fig, rows, limit):
+    for r in rows[-limit:]:
+        color='#059669' if r['side']==1 else '#dc2626'
+        label=r['name'].replace('_',' ').title()+f" ({r['minutes']}m)"
+        for j,k,y,z in r['lines']:
+            fig.add_trace(go.Scatter(x=[j,k],y=[y,z],mode='lines',line=dict(color=color,width=2,dash='dash'),hovertemplate=label+' | geometry only<extra></extra>',showlegend=False),row=1,col=1)
+        fig.add_annotation(x=r['anchor'],y=r['price'],text=label,showarrow=True,arrowhead=0,ax=35,ay=-35 if r['side']==1 else 35,font=dict(size=10,color=color),bgcolor='rgba(255,255,255,.9)',bordercolor=color,row=1,col=1)
+
+
 def render_symbol(symbol):
     raw=fetch_bars_1m(symbol,_bucket(live,int(refresh_secs)))
     if raw.empty: st.error('No bars returned. Check ticker and Alpaca access.');return
@@ -400,6 +443,10 @@ def render_symbol(symbol):
         confirmed=events[events.Status=='Confirmed structure']
         if not confirmed.empty:
             fig.add_trace(go.Scatter(x=confirmed['Confirmed ET']-pd.Timedelta(minutes=1),y=confirmed.Level,mode='markers',marker=dict(symbol='diamond',size=9,color='#a855f7'),name='Research confirmation'),row=1,col=1)
+    patterns=[]
+    if show_patterns:
+        patterns=sorted([r for n in pattern_frames for r in pattern_overlays(parts,int(n))],key=lambda r:r['detected'])
+        draw_patterns(fig,patterns,pattern_limit)
     st.plotly_chart(fig,use_container_width=True,key=f'chart_{symbol}',config={'scrollZoom':True,'displaylogo':False})
     st.caption('EMA9: amber | EMA20: blue | VWAP: purple | Diamond: structural confirmation (research only)')
     st.subheader('Reversal research')
@@ -407,16 +454,12 @@ def render_symbol(symbol):
     else:
         st.dataframe(events.tail(8).iloc[::-1][['Detected ET','Original trend','Reversal watch','Status','Confirmed ET','Outcome','Net bps']],hide_index=True,use_container_width=True)
         st.download_button('Export research events',events.to_csv(index=False),f'{symbol}_v36_1_events.csv')
-    with st.expander('Optional chart-pattern context'):
-        for n in (1,5):
-            bars=latest[['Open','High','Low','Close','Volume']]
-            if n==5:
-                bars=complete_five(bars)
-            tr=pd.concat([bars.High-bars.Low,(bars.High-bars.Close.shift()).abs(),(bars.Low-bars.Close.shift()).abs()],axis=1).max(axis=1)
-            at=tr.rolling(14).mean().iloc[-1] if len(bars) else np.nan
-            names=geometry(bars.tail(12).to_numpy(),at) if len(bars)>=14 else []
-            st.write(f'{n}m: '+(', '.join(k.replace('_',' ') for k,d in names) if names else 'No qualifying geometry'))
-        st.caption('Experimental geometry only; not trade signals or fitted breakout levels.')
+    with st.expander('Chart pattern history'):
+        if patterns:
+            table=pd.DataFrame([{ 'Detected ET':r['detected'], 'Pattern':r['name'].replace('_',' ').title(), 'Timeframe':f"{r['minutes']}m", 'Status':'Geometry observed (unconfirmed)'} for r in patterns])
+            st.dataframe(table.iloc[::-1],hide_index=True,use_container_width=True)
+        else: st.caption('No qualifying patterns in selected timeframes, or overlays disabled.')
+        st.caption('Historical geometry observations; dashed lines are fitted guides, not confirmed breakout levels or trade signals.')
     with st.expander('Data quality'):
         st.write({'Missing minutes through last received bar':len(missing),'Contiguous segments':len(parts),'Latest uninterrupted candles':len(latest),'Delayed data':bool(stale),'VWAP incomplete':incomplete})
         if incomplete: st.write([t.strftime('%H:%M ET') for t in missing])
@@ -424,13 +467,16 @@ def render_symbol(symbol):
     with st.expander('Research measurements'):
         st.write({k: round(float(v),3) for k,v in metrics.items()});st.caption('ATR ratio, recent volume acceleration and directional efficiency are descriptive only. Trade simulation uses 4 bps costs, 1 ATR stop, 2R target, 30-minute timeout; overlapping events are not independent.')
 
-st.set_page_config(page_title="Stock Market Structure V36.1",layout="wide")
-st.title("Stock | Market Structure V36.1")
+st.set_page_config(page_title="Stock Market Structure V36.2",layout="wide")
+st.title("Stock | Market Structure V36.2")
 symbol_input = st.text_input("US-listed stock or ETF ticker", value=DEFAULT_SYMBOL, max_chars=16,
                              help="Enter one ticker, e.g. QQQ, AAPL, NVDA, MSFT, BRK.B").strip().upper()
 valid_symbol = bool(re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,14}", symbol_input))
 if not valid_symbol:
     st.error("Enter one valid US-listed ticker symbol (letters, numbers, dot or hyphen).")
+show_patterns=st.toggle('Show chart patterns',value=True)
+pattern_frames=st.multiselect('Pattern timeframes (minutes)',[1,5],default=[1]) if show_patterns else []
+pattern_limit=st.selectbox('Maximum patterns on chart',[3,5,10],index=1) if show_patterns else 5
 live=st.toggle("Live updates",value=True)
 refresh_secs=st.selectbox("Refresh interval (seconds)",[30,60,120],index=1)
 if st.button("Refresh selected symbol now", disabled=not valid_symbol):
