@@ -1,4 +1,4 @@
-"""Single-symbol Market Structure V36. One selected US-listed stock/ETF at a time.
+"""Single-symbol Market Structure V36.1. One selected US-listed stock/ETF at a time.
 Descriptive market observations only; no validated trade signals.
 """
 import os
@@ -344,21 +344,58 @@ def research_events(x, cost=4.0):
     return pd.DataFrame(rows), {'compression':comp.iloc[-1], 'acceleration':accel.iloc[-1], 'efficiency':eff.iloc[-1]}
 
 
+def gap_segments(day, prev=None):
+    """Reset rolling features at gaps; preserve observed session VWAP."""
+    groups = day.index.to_series().diff().ne(pd.Timedelta(minutes=1)).cumsum()
+    parts = [price_action_features(g, prev, bar_minutes=1) for _, g in day.groupby(groups)]
+    x = pd.concat(parts)
+    x['VWAP'] = session_vwap(day)
+    opening = pd.date_range(day.index[0].normalize()+pd.Timedelta(hours=9, minutes=30), periods=15, freq='min')
+    x['ORHigh'] = np.nan; x['ORLow'] = np.nan
+    if opening.isin(day.index).all():
+        x.loc[x.index >= opening[-1], 'ORHigh'] = day.loc[opening,'High'].max()
+        x.loc[x.index >= opening[-1], 'ORLow'] = day.loc[opening,'Low'].min()
+    if prev is not None and not prev.empty:
+        x.attrs['prior_levels'] = {'PDH':float(prev.High.max()),'PDL':float(prev.Low.min()),'PDC':float(prev.Close.iloc[-1])}
+    return x, [x.loc[g.index].copy() for _,g in day.groupby(groups)]
+
+
+def complete_five(bars):
+    agg = bars.resample('5min').agg({'Open':'first','High':'max','Low':'min','Close':'last','Volume':'sum'})
+    counts = bars.Close.resample('5min').count()
+    return agg.loc[counts.eq(5)].dropna()
+
+
+def gap_research(parts):
+    frames=[]; metrics={}
+    for i, part in enumerate(parts):
+        events, metrics = research_events(part)
+        if not events.empty:
+            if i < len(parts)-1:
+                events.loc[events.Status.eq('Watching'),'Status']='Interrupted by gap'
+                events.loc[events.Outcome.eq('Pending'),'Outcome']='Unknown (data gap)'
+                events.loc[events.Status.eq('Confirmed structure') & events.Outcome.eq('Not entered'),'Outcome']='Unknown (data gap)'
+            frames.append(events)
+    return (pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()), metrics
+
+
 def render_symbol(symbol):
     raw=fetch_bars_1m(symbol,_bucket(live,int(refresh_secs)))
     if raw.empty: st.error('No bars returned. Check ticker and Alpaca access.');return
     dates=sorted(set(raw.index.date)); day=completed_1m(raw[raw.index.date==dates[-1]])
     if day.empty: st.info('Waiting for completed candles.');return
     prev=raw[raw.index.date==dates[-2]] if len(dates)>1 else None
-    x=price_action_features(day,prev,bar_minutes=1); last=x.iloc[-1]; end=x.index[-1]+pd.Timedelta(minutes=1)
+    x, parts=gap_segments(day,prev); latest=parts[-1]; last=x.iloc[-1]; end=x.index[-1]+pd.Timedelta(minutes=1)
+    opening=day.index[0].normalize()+pd.Timedelta(hours=9,minutes=30)
+    missing=pd.date_range(opening,day.index[-1],freq="min").difference(day.index)
+    incomplete=bool(len(missing))
     stale=in_market_hours() and (pd.Timestamp.now(tz=ET)-end).total_seconds()>120
-    a,b,c=st.columns(3);a.metric(symbol,f'${last.Close:.2f}');b.metric('Market context',v33_market_state(x)['state']);c.metric('Last completed ET',end.strftime('%b %d %H:%M'))
+    a,b,c=st.columns(3);a.metric(symbol,f'${last.Close:.2f}');b.metric('Market context',v33_market_state(latest)['state'] + ('*' if incomplete else ''));c.metric('Last completed ET',end.strftime('%b %d %H:%M'))
     if stale: st.warning('Delayed data: research observations may be stale.')
     fig=clean_price_chart(symbol,x)
-    contiguous=(len(x)<2 or (np.diff(x.index.asi8)==60_000_000_000).all()) and x.index[0].strftime('%H:%M')=='09:30'
-    if not contiguous:
-        st.plotly_chart(fig,use_container_width=True);st.warning('Missing session candles: research disabled.');return
-    events, metrics=research_events(x)
+    events, metrics=gap_research(parts)
+    if incomplete:
+        st.caption(f'Data gaps: {len(missing)} minute(s). VWAP and trend context use available data only; details below.')
     if not events.empty:
         confirmed=events[events.Status=='Confirmed structure']
         if not confirmed.empty:
@@ -369,22 +406,26 @@ def render_symbol(symbol):
     if events.empty: st.write('No exhaustion candidate in this session.')
     else:
         st.dataframe(events.tail(8).iloc[::-1][['Detected ET','Original trend','Reversal watch','Status','Confirmed ET','Outcome','Net bps']],hide_index=True,use_container_width=True)
-        st.download_button('Export research events',events.to_csv(index=False),f'{symbol}_v36_events.csv')
+        st.download_button('Export research events',events.to_csv(index=False),f'{symbol}_v36_1_events.csv')
     with st.expander('Optional chart-pattern context'):
         for n in (1,5):
-            bars=x[['Open','High','Low','Close','Volume']]
+            bars=latest[['Open','High','Low','Close','Volume']]
             if n==5:
-                bars=bars.resample('5min').agg({'Open':'first','High':'max','Low':'min','Close':'last','Volume':'sum'}).loc[lambda z:z.index+pd.Timedelta(minutes=5)<=end].dropna()
+                bars=complete_five(bars)
             tr=pd.concat([bars.High-bars.Low,(bars.High-bars.Close.shift()).abs(),(bars.Low-bars.Close.shift()).abs()],axis=1).max(axis=1)
             at=tr.rolling(14).mean().iloc[-1] if len(bars) else np.nan
             names=geometry(bars.tail(12).to_numpy(),at) if len(bars)>=14 else []
             st.write(f'{n}m: '+(', '.join(k.replace('_',' ') for k,d in names) if names else 'No qualifying geometry'))
         st.caption('Experimental geometry only; not trade signals or fitted breakout levels.')
+    with st.expander('Data quality'):
+        st.write({'Missing minutes through last received bar':len(missing),'Contiguous segments':len(parts),'Latest uninterrupted candles':len(latest),'Delayed data':bool(stale),'VWAP incomplete':incomplete})
+        if incomplete: st.write([t.strftime('%H:%M ET') for t in missing])
+        st.caption('No synthetic candles. Rolling research restarts after gaps; 60 completed contiguous candles are required for exhaustion detection. VWAP uses observed session volume only.')
     with st.expander('Research measurements'):
         st.write({k: round(float(v),3) for k,v in metrics.items()});st.caption('ATR ratio, recent volume acceleration and directional efficiency are descriptive only. Trade simulation uses 4 bps costs, 1 ATR stop, 2R target, 30-minute timeout; overlapping events are not independent.')
 
-st.set_page_config(page_title="Stock Market Structure V36",layout="wide")
-st.title("Stock | Market Structure V36")
+st.set_page_config(page_title="Stock Market Structure V36.1",layout="wide")
+st.title("Stock | Market Structure V36.1")
 symbol_input = st.text_input("US-listed stock or ETF ticker", value=DEFAULT_SYMBOL, max_chars=16,
                              help="Enter one ticker, e.g. QQQ, AAPL, NVDA, MSFT, BRK.B").strip().upper()
 valid_symbol = bool(re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,14}", symbol_input))
