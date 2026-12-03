@@ -1,4 +1,4 @@
-"""Single-symbol Market Structure V34. One selected US-listed stock/ETF at a time.
+"""Single-symbol Market Structure V36. One selected US-listed stock/ETF at a time.
 Descriptive market observations only; no validated trade signals.
 """
 import os
@@ -12,6 +12,7 @@ import requests
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
+import exchange_calendars as xc
 
 ET = ZoneInfo("America/New_York")
 ALPACA_BASE = "https://data.alpaca.markets/v2"
@@ -88,7 +89,14 @@ def fetch_bars_1m(symbol: str, bucket: int = 0,
     df = df.sort_index()
     mins = df.index.hour * 60 + df.index.minute
     df = df[(mins >= 570) & (mins < 960)]          # 09:30 <= t < 16:00 ET
-    return df[~df.index.duplicated(keep="last")]
+    df = df[~df.index.duplicated(keep="last")]
+    cal = xc.get_calendar('XNYS')
+    parts = []
+    for day, g in df.groupby(df.index.date):
+        d = pd.Timestamp(day)
+        if cal.is_session(d):
+            parts.append(g[(g.index >= cal.session_open(d)) & (g.index < cal.session_close(d))])
+    return pd.concat(parts) if parts else df.iloc[:0]
 
 
 def session_vwap(df5: pd.DataFrame) -> pd.Series:
@@ -118,7 +126,7 @@ def in_market_hours(now: datetime | None = None) -> bool:
         close_utc = cal.session_close(session)
         return pd.Timestamp(now).tz_convert('UTC') < close_utc
     except (ImportError, KeyError, ValueError, TypeError, AttributeError):
-        return True  # weekday 09:30-16:00 ET fallback if calendar unavailable
+        return False  # fail closed if calendar unavailable
 
 
 def completed_1m(df1: pd.DataFrame, asof=None) -> pd.DataFrame:
@@ -129,8 +137,7 @@ def completed_1m(df1: pd.DataFrame, asof=None) -> pd.DataFrame:
     if now.tzinfo is None:
         now = now.tz_localize(ET)
     out = df1.sort_index().copy()
-    if out.index[-1].date() == now.date():
-        out = out[out.index + pd.Timedelta(minutes=1) <= now]
+    out = out[out.index + pd.Timedelta(minutes=1) <= now]
     return out
 
 
@@ -227,35 +234,17 @@ def clean_price_chart(sym: str, x: pd.DataFrame) -> go.Figure:
         fig.add_annotation(x=1.005,xref='paper',y=float(price),yref='y',
             text=f'{label} {price:.2f}',showarrow=False,xanchor='left',
             font=dict(size=9,color=level_colors.get(label,'#64748b')))
-    # Approximate session volume-at-price, drawn in a reserved right strip.
-    typical=(x.High+x.Low+x.Close)/3.0
-    bins=np.linspace(low,high,25) if high>low else np.array([])
-    if high>low:
-        weights,_=np.histogram(typical.to_numpy(float),bins=bins,
-                               weights=x.Volume.to_numpy(float))
-        maxv=float(weights.max()) if len(weights) else 0
-        if maxv>0:
-            for i,v in enumerate(weights):
-                if v<=0:continue
-                width=.105*float(v)/maxv
-                fig.add_shape(type='rect',xref='paper',yref='y',
-                    x0=.885,x1=.885+width,y0=float(bins[i]),y1=float(bins[i+1]),
-                    line_width=0,fillcolor='rgba(99,124,215,.30)',layer='below')
-            poc=int(np.argmax(weights))
-            fig.add_annotation(x=.89,xref='paper',y=float((bins[poc]+bins[poc+1])/2),
-                yref='y',text='POC proxy',showarrow=False,xanchor='left',
-                font=dict(size=9,color='#475569'))
     fig.update_layout(title=None,height=690,
         margin=dict(l=42,r=115,t=12,b=30),
-        xaxis=dict(domain=[0,.86],rangeslider_visible=False,showgrid=False),
-        xaxis2=dict(domain=[0,.86],rangeslider_visible=False,
+        xaxis=dict(domain=[0,1],rangeslider_visible=False,showgrid=False),
+        xaxis2=dict(domain=[0,1],rangeslider_visible=False,
                     tickformat='%H:%M',showgrid=False),
         yaxis=dict(title=None,side='right',showgrid=True,
                    gridcolor='rgba(125,125,125,.12)',tickformat='.2f'),
         yaxis2=dict(title='Volume',showgrid=True,
                     gridcolor='rgba(125,125,125,.08)',tickformat='~s'),
         barmode='overlay',hovermode='x unified',dragmode='zoom',
-        showlegend=False, uirevision=f'{sym}-price-action-v23')
+        showlegend=False, uirevision=f'{sym}-price-action-v36')
     fig.update_xaxes(rangebreaks=[dict(bounds=['sat','mon']),
                                   dict(bounds=[16,9.5],pattern='hour')])
     fig.update_yaxes(range=[low-max((high-low)*.06,high*.0005),
@@ -281,170 +270,121 @@ def v33_market_state(x):
     return {'state':state,'detail':detail,'direction':direction}
 
 
-def v35_events(x, cost_bps=4.0, cooldown=12, min_break_atr=0.20,
-               confirm_bars=3, acceptance_bars=2):
-    """Causal frozen-level breakout lifecycle. Detection never uses future bars.
 
-    Later candles resolve a candidate, with confirmation timestamp recorded at
-    the time confirmation becomes knowable. Forward outcomes are scored only
-    when the requested number of consecutive same-session minutes exists.
-    """
-    columns = ['Detected ET','Event','Direction','Level','Detection price',
-               'RVOL','Status','Resolved ET','Resolution price','Evidence',
-               '5m bps','5m outcome','10m bps','10m outcome',
-               '15m bps','15m outcome','MFE 15m bps','MAE 15m bps','Net 15m bps']
-    if len(x) < 26:
-        return pd.DataFrame(columns=columns)
-    d=x.sort_index()
-    close=d.Close.to_numpy(float); high=d.High.to_numpy(float)
-    low=d.Low.to_numpy(float); vol=d.RVOL20.to_numpy(float)
-    ema9=d.EMA9.to_numpy(float); ema20=d.EMA20.to_numpy(float)
-    vwap=d.VWAP.to_numpy(float)
-    rows=[]; last_candidate=-10000
-    for i in range(25,len(d)):
-        if i-last_candidate < cooldown: continue
-        atr=max(float(np.mean(high[i-14:i]-low[i-14:i])),close[i]*0.00005)
-        hi=float(max(high[i-12:i])); lo=float(min(low[i-12:i]))
-        choices=[]
-        # Breakout threshold uses levels frozen from candles BEFORE detection.
-        if close[i]>hi+min_break_atr*atr and close[i-1]<=max(high[i-13:i-1]):
-            choices.append(('Range breakout',1,hi))
-        if close[i]<lo-min_break_atr*atr and close[i-1]>=min(low[i-13:i-1]):
-            choices.append(('Range breakdown',-1,lo))
-        if pd.notna(d.ORHigh.iloc[i]) and pd.notna(d.ORLow.iloc[i]):
-            oh=float(d.ORHigh.iloc[i]); ol=float(d.ORLow.iloc[i])
-            if close[i]>oh+min_break_atr*atr and close[i-1]<=oh:
-                choices.insert(0,('Opening-range breakout',1,oh))
-            if close[i]<ol-min_break_atr*atr and close[i-1]>=ol:
-                choices.insert(0,('Opening-range breakdown',-1,ol))
-        if not choices: continue
-        name,side,level=choices[0]
-        last_candidate=i
-        aligned=(close[i]>vwap[i] and ema9[i]>ema20[i]) if side==1 else (close[i]<vwap[i] and ema9[i]<ema20[i])
-        status='Candidate'; resolved=None; explanation=('Trend aligned' if aligned else 'Against EMA/VWAP trend')
-        # Check at most N subsequent *completed* candles, never a future session.
-        held=0
-        for j in range(i+1,min(len(d),i+confirm_bars+1)):
-            if d.index[j].date()!=d.index[i].date() or d.index[j]-d.index[j-1]!=pd.Timedelta(minutes=1):
-                break
-            if side*(close[j]-level) <= 0:
-                status='Failed'; resolved=j; explanation='Close reclaimed broken level';break
-            held+=1
-            if held>=acceptance_bars:
-                status='Confirmed';resolved=j;explanation=f'{held} subsequent closes held beyond level';break
-        if resolved is None and len(d)>i+confirm_bars and d.index[i+confirm_bars].date()==d.index[i].date():
-            status='Unresolved'; resolved=i+confirm_bars
-            explanation='No confirmation within monitoring window'
-        # A confirmed breakout may later fail. Track the FIRST reclaim within 15m.
-        if status=='Confirmed':
-            for j in range(resolved+1,min(len(d),i+16)):
-                if d.index[j].date()!=d.index[i].date() or d.index[j]-d.index[j-1]!=pd.Timedelta(minutes=1): break
-                if side*(close[j]-level)<=0:
-                    status='Failed after confirmation';resolved=j
-                    explanation='Later close reclaimed broken level';break
-        row={'Detected ET':d.index[i].strftime('%Y-%m-%d %H:%M'),
-             'Event':name,'Direction':'UP' if side==1 else 'DOWN',
-             'Level':round(level,3),'Detection price':round(close[i],3),
-             'RVOL':round(vol[i],2) if np.isfinite(vol[i]) else np.nan,
-             'Status':status,
-             'Resolved ET':d.index[resolved].strftime('%Y-%m-%d %H:%M') if resolved is not None else None,
-             'Resolution price':round(close[resolved],3) if resolved is not None else np.nan,
-             'Evidence':explanation}
-        for m in (5,10,15):
-            j=i+m
-            valid=(j<len(d) and d.index[j].date()==d.index[i].date() and
-                   d.index[j]-d.index[i]==pd.Timedelta(minutes=m))
-            result=side*(close[j]/close[i]-1)*10000 if valid else np.nan
-            row[f'{m}m bps']=round(result,2) if valid else np.nan
-            row[f'{m}m outcome']=('Correct' if result>0 else 'Incorrect' if result<0 else 'Flat') if valid else 'Pending / unavailable'
-        j=i+15
-        valid=(j<len(d) and d.index[j].date()==d.index[i].date() and
-               d.index[j]-d.index[i]==pd.Timedelta(minutes=15) and
-               all(d.index[k]-d.index[k-1]==pd.Timedelta(minutes=1) for k in range(i+1,j+1)))
-        if valid:
-            fav=(high[i+1:j+1]/close[i]-1)*10000 if side==1 else (1-low[i+1:j+1]/close[i])*10000
-            adv=(low[i+1:j+1]/close[i]-1)*10000 if side==1 else (1-high[i+1:j+1]/close[i])*10000
-            row['MFE 15m bps']=round(max(0,float(fav.max())),2)
-            row['MAE 15m bps']=round(min(0,float(adv.min())),2)
-            row['Net 15m bps']=round(row['15m bps']-cost_bps,2)
-        else:
-            row['MFE 15m bps']=np.nan;row['MAE 15m bps']=np.nan;row['Net 15m bps']=np.nan
-        rows.append(row)
-    return pd.DataFrame(rows,columns=columns)
+def fit(x,y):
+    z=x-x.mean(); s=np.dot(z,y)/np.dot(z,z); return s,y.mean()-s*x.mean()
+
+def geometry(a, atr):
+    # completed 12-bar window; extrema confirmed by one bar on either side
+    h,l,c=a[:,1],a[:,2],a[:,3]; n=len(a); out=[]
+    if n<12 or not np.isfinite(atr) or atr<=0:return out
+    x=np.arange(n); ph=np.where((h[1:-1]>h[:-2])&(h[1:-1]>=h[2:]))[0]+1; pl=np.where((l[1:-1]<l[:-2])&(l[1:-1]<=l[2:]))[0]+1
+    if len(ph)>=2 and len(pl)>=2:
+        sh,ih=fit(ph,h[ph]); sl,il=fit(pl,l[pl])
+        err=max(np.max(abs(h[ph]-(sh*ph+ih))),np.max(abs(l[pl]-(sl*pl+il))))
+        w0=ih-il; w1=w0+(sh-sl)*(n-1)
+        if err<=.65*atr and w0>0 and w1>0:
+            contract=w1<.8*w0
+            if contract and abs(sh)<=.05*atr and sl>.06*atr:out.append(('ascending_triangle',1))
+            if contract and abs(sl)<=.05*atr and sh<-.06*atr:out.append(('descending_triangle',-1))
+            if contract and sh>.03*atr and sl>sh+.03*atr:out.append(('rising_wedge',-1))
+            if contract and sl<-.03*atr and sh<sl-.03*atr:out.append(('falling_wedge',1))
+    # flags: initial impulse, then shallow countertrend channel
+    pole=c[4]-c[0]; xx=np.arange(7); sh=np.dot(xx-3,h[5:])/28; sl=np.dot(xx-3,l[5:])/28
+    if abs(pole)>=2*atr and abs(sh-sl)<.15*atr:
+        if pole>0 and sh<0 and sl<0 and c[4]-min(l[5:])<=.65*pole:out.append(('bull_flag',1))
+        if pole<0 and sh>0 and sl>0 and max(h[5:])-c[4]<=-.65*pole:out.append(('bear_flag',-1))
+    for piv,v,d,opp in [(ph,h,-1,l),(pl,l,1,h)]:
+        if len(piv)>=2:
+            p,q=piv[-2:]; depth=(v[p]-min(opp[p:q+1])) if d==-1 else (max(opp[p:q+1])-v[p])
+            if q-p>=3 and abs(v[p]-v[q])<=.4*atr and depth>=1.2*atr:out.append(('double_top' if d==-1 else 'double_bottom',d))
+        if len(piv)>=3:
+            p,q,r=piv[-3:]; prominence=d*(min(v[p],v[r])-v[q]) if d==1 else v[q]-max(v[p],v[r])
+            if q-p>=2 and r-q>=2 and abs(v[p]-v[r])<=.5*atr and prominence>=.6*atr:out.append(('head_shoulders' if d==-1 else 'inverse_head_shoulders',d))
+    return out
 
 
-def render_symbol(symbol: str):
-    try:
-        raw = fetch_bars_1m(symbol, _bucket(live, int(refresh_secs)))
-        if raw.empty:
-            st.error(f"No {symbol} bars available. Check the ticker, Alpaca feed, or market-data access.")
-            return
-        dates = sorted(set(raw.index.date))
-        day = raw[raw.index.date == dates[-1]]
-        prev = raw[raw.index.date == dates[-2]] if len(dates) > 1 else None
-        complete = completed_1m(day)
-        if complete.empty:
-            st.info(f"Waiting for the first completed {symbol} candle.")
-            return
-        x = price_action_features(complete, prev, bar_minutes=1)
-        state = v33_market_state(x)
-        last = x.iloc[-1]
-        bar_end = x.index[-1] + pd.Timedelta(minutes=1)
-        now = pd.Timestamp.now(tz=ET)
-        if bar_end.date() == now.date() and in_market_hours(now) and (now-bar_end).total_seconds() > 120:
-            st.warning(f"{symbol} data delayed: last completed candle ended {bar_end:%H:%M} ET.")
-        a,b,c,d = st.columns(4)
-        a.metric(symbol, f"${float(last.Close):.2f}")
-        b.metric("Market state", state['state'])
-        c.metric("Price vs VWAP", "ABOVE" if last.Close > last.VWAP else "BELOW")
-        d.metric("Last completed", bar_end.strftime('%H:%M ET'))
-        st.plotly_chart(clean_price_chart(symbol,x), use_container_width=True,
-                        key=f"chart_{symbol}", config={"scrollZoom":True,"displaylogo":False})
-        with st.expander("Event detection settings", expanded=False):
-            cost=st.number_input("Assumed round-trip cost (bps)",0.0,30.0,4.0,0.5,key="qqq_cost")
-            cooldown=st.slider("Minimum minutes between events",5,30,12,key="qqq_cooldown")
-            buffer=st.slider("Breakout distance (ATR multiple)",0.0,0.8,0.20,0.05,key="qqq_buffer")
-        # Chart accuracy: expose timestamp and indicator values from the latest CLOSED bar.
-        with st.expander("Chart accuracy checks", expanded=False):
-            st.write(f"Source: Alpaca 1-minute regular-session bars | Last closed: {bar_end:%Y-%m-%d %H:%M} ET")
-            st.write(f"EMA9 ${last.EMA9:.3f} | EMA20 ${last.EMA20:.3f} | VWAP ${last.VWAP:.3f}")
-            st.caption("VWAP uses typical price (H+L+C)/3 weighted by each bar's volume; it is an approximation, not trade-level VWAP. Prices may differ across data feeds.")
-        # Trend detection: market state and its supporting evidence remain separate from signals.
-        st.caption(f"Trend context: {state['detail']}")
-        events=v35_events(x,cost,cooldown,buffer)
-        st.subheader(f"{symbol} breakout lifecycle")
-        if events.empty:
-            st.write("No qualifying structural event yet.")
-        else:
-            counts=events["Status"].value_counts()
-            a1,a2,a3=st.columns(3)
-            a1.metric("Candidates",len(events))
-            a2.metric("Confirmed",int(counts.get("Confirmed",0)))
-            a3.metric("Failed / reversed",int(counts.get("Failed",0)+counts.get("Failed after confirmation",0)))
-            recent=events.iloc[::-1].head(12)
-            st.dataframe(recent,hide_index=True,use_container_width=True,
-                         height=min(480,55+len(recent)*36))
-            st.download_button(f"Export {symbol} events",events.to_csv(index=False).encode('utf-8'),
-                               f'{symbol}_events.csv','text/csv',key=f'export_{symbol}')
-            # Score only events with a full same-session forward horizon.
-            with st.expander("Signal quality — observed forward outcomes", expanded=False):
-                cols=st.columns(3)
-                for col, minutes in zip(cols,(5,10,15)):
-                    vals=pd.to_numeric(events[f'{minutes}m bps'],errors='coerce').dropna()
-                    if len(vals):
-                        col.metric(f'{minutes}m positive direction',f'{(vals>0).mean():.0%}')
-                        col.caption(f'{len(vals)} observations | mean {vals.mean():+.1f} bps gross')
-                    else:
-                        col.metric(f'{minutes}m positive direction','N/A')
-                scored=pd.to_numeric(events['Net 15m bps'],errors='coerce').dropna()
-                if len(scored):
-                    st.write(f"15m hypothetical net after {cost:.1f} bps cost: mean {scored.mean():+.1f} bps; positive {(scored>0).mean():.0%} (n={len(scored)}).")
-                st.caption("These events can overlap and are not independent trades. Returns assume fills at the signal close and are not validated performance. Historical data is reconstructed, not a live event ledger.")
-    except Exception as exc:
-        st.error(f"{symbol} dashboard error: {exc}")
+def research_events(x, cost=4.0):
+    # Phase 5 exhaustion and Phase 8 five-bar confirmation, unchanged thresholds.
+    c,h,l,o,v=[x[k] for k in ['Close','High','Low','Open','Volume']]
+    atr=pd.concat([h-l,(h-c.shift()).abs(),(l-c.shift()).abs()],axis=1).max(axis=1).rolling(14).mean().shift()
+    mac=x.EMA9-x.EMA20; hist=mac-mac.ewm(span=9,adjust=False).mean()
+    align=pd.Series(np.where((x.EMA9>x.EMA20)&(c>x.VWAP),1,np.where((x.EMA9<x.EMA20)&(c<x.VWAP),-1,0)),index=x.index)
+    age=align.groupby(align.ne(align.shift()).cumsum()).cumcount()+1
+    hi=h.shift().rolling(20).max(); lo=l.shift().rolling(20).min()
+    eff=(c-c.shift(15)).abs()/c.diff().abs().rolling(15).sum()
+    comp=atr/atr.shift(15); accel=v.rolling(3).mean()/v.shift(3).rolling(15).mean()
+    a=x[['Open','High','Low','Close','Volume']].to_numpy(); rows=[]
+    for i in range(60,len(x)):
+        at=atr.iloc[i]
+        if not np.isfinite(at) or at<=0: continue
+        for d,lev in [(1,hi.iloc[i]),(-1,lo.iloc[i])]:
+            if not (d*(c.iloc[i]-lev)>=.15*at and d*(c.iloc[i-1]-lev)<.15*at): continue
+            prior=age.iloc[i-1] if align.iloc[i-1]==d else 0
+            dist=d*(c.iloc[i]-x.VWAP.iloc[i])/at
+            wick=(h.iloc[i]-max(o.iloc[i],c.iloc[i]) if d==1 else min(o.iloc[i],c.iloc[i])-l.iloc[i])/max(h.iloc[i]-l.iloc[i],1e-9)
+            exhausted=prior>=15 and dist>=4 and (wick>=.35 or d*(hist.iloc[i]-hist.iloc[i-3])<0)
+            if not exhausted: continue
+            side=-d; boundary=min(l.iloc[i-5:i]) if d==1 else max(h.iloc[i-5:i]); j=None
+            for k in range(i+1,min(i+16,len(x))):
+                if side*(c.iloc[k]-boundary)>.15*at: j=k;break
+            row={'Detected ET':x.index[i]+pd.Timedelta(minutes=1),'Original trend':'UP' if d==1 else 'DOWN','Reversal watch':'DOWN' if d==1 else 'UP','Level':boundary,'ATR':at,'Status':'Confirmed structure' if j is not None else ('Expired' if len(x)>i+15 else 'Watching'),'Confirmed ET':x.index[j]+pd.Timedelta(minutes=1) if j is not None else pd.NaT,'Delay min':j-i if j is not None else np.nan,'Net bps':np.nan,'Outcome':'Not entered'}
+            if j is not None and j+1<len(x):
+                en=j+1; entry=a[en,0]; stop=entry-side*at; target=entry+side*2*at; row.update({'Entry ET':x.index[en],'Entry':entry,'Stop':stop,'Target':target,'Outcome':'Pending'})
+                for k in range(en,min(en+30,len(x))):
+                    op,hh,ll,cl,_=a[k]; adverse=ll if side==1 else hh; favorable=hh if side==1 else ll
+                    if side*(op-stop)<=0: px=op; reason='Stop'
+                    elif side*(op-target)>=0: px=target; reason='Target'
+                    elif side*(adverse-stop)<=0: px=stop; reason='Stop'
+                    elif side*(favorable-target)>=0: px=target; reason='Target'
+                    elif k==en+29: px=cl; reason='Timeout'
+                    else: continue
+                    row.update({'Outcome':reason,'Net bps':side*(px-entry)/entry*10000-cost,'Exit ET':x.index[k]+pd.Timedelta(minutes=1)});break
+            rows.append(row)
+    return pd.DataFrame(rows), {'compression':comp.iloc[-1], 'acceleration':accel.iloc[-1], 'efficiency':eff.iloc[-1]}
 
-st.set_page_config(page_title="Stock Market Structure V35",layout="wide")
-st.title("Stock | Market Structure V35")
+
+def render_symbol(symbol):
+    raw=fetch_bars_1m(symbol,_bucket(live,int(refresh_secs)))
+    if raw.empty: st.error('No bars returned. Check ticker and Alpaca access.');return
+    dates=sorted(set(raw.index.date)); day=completed_1m(raw[raw.index.date==dates[-1]])
+    if day.empty: st.info('Waiting for completed candles.');return
+    prev=raw[raw.index.date==dates[-2]] if len(dates)>1 else None
+    x=price_action_features(day,prev,bar_minutes=1); last=x.iloc[-1]; end=x.index[-1]+pd.Timedelta(minutes=1)
+    stale=in_market_hours() and (pd.Timestamp.now(tz=ET)-end).total_seconds()>120
+    a,b,c=st.columns(3);a.metric(symbol,f'${last.Close:.2f}');b.metric('Market context',v33_market_state(x)['state']);c.metric('Last completed ET',end.strftime('%b %d %H:%M'))
+    if stale: st.warning('Delayed data: research observations may be stale.')
+    fig=clean_price_chart(symbol,x)
+    contiguous=(len(x)<2 or (np.diff(x.index.asi8)==60_000_000_000).all()) and x.index[0].strftime('%H:%M')=='09:30'
+    if not contiguous:
+        st.plotly_chart(fig,use_container_width=True);st.warning('Missing session candles: research disabled.');return
+    events, metrics=research_events(x)
+    if not events.empty:
+        confirmed=events[events.Status=='Confirmed structure']
+        if not confirmed.empty:
+            fig.add_trace(go.Scatter(x=confirmed['Confirmed ET']-pd.Timedelta(minutes=1),y=confirmed.Level,mode='markers',marker=dict(symbol='diamond',size=9,color='#a855f7'),name='Research confirmation'),row=1,col=1)
+    st.plotly_chart(fig,use_container_width=True,key=f'chart_{symbol}',config={'scrollZoom':True,'displaylogo':False})
+    st.caption('EMA9: amber | EMA20: blue | VWAP: purple | Diamond: structural confirmation (research only)')
+    st.subheader('Reversal research')
+    if events.empty: st.write('No exhaustion candidate in this session.')
+    else:
+        st.dataframe(events.tail(8).iloc[::-1][['Detected ET','Original trend','Reversal watch','Status','Confirmed ET','Outcome','Net bps']],hide_index=True,use_container_width=True)
+        st.download_button('Export research events',events.to_csv(index=False),f'{symbol}_v36_events.csv')
+    with st.expander('Optional chart-pattern context'):
+        for n in (1,5):
+            bars=x[['Open','High','Low','Close','Volume']]
+            if n==5:
+                bars=bars.resample('5min').agg({'Open':'first','High':'max','Low':'min','Close':'last','Volume':'sum'}).loc[lambda z:z.index+pd.Timedelta(minutes=5)<=end].dropna()
+            tr=pd.concat([bars.High-bars.Low,(bars.High-bars.Close.shift()).abs(),(bars.Low-bars.Close.shift()).abs()],axis=1).max(axis=1)
+            at=tr.rolling(14).mean().iloc[-1] if len(bars) else np.nan
+            names=geometry(bars.tail(12).to_numpy(),at) if len(bars)>=14 else []
+            st.write(f'{n}m: '+(', '.join(k.replace('_',' ') for k,d in names) if names else 'No qualifying geometry'))
+        st.caption('Experimental geometry only; not trade signals or fitted breakout levels.')
+    with st.expander('Research measurements'):
+        st.write({k: round(float(v),3) for k,v in metrics.items()});st.caption('ATR ratio, recent volume acceleration and directional efficiency are descriptive only. Trade simulation uses 4 bps costs, 1 ATR stop, 2R target, 30-minute timeout; overlapping events are not independent.')
+
+st.set_page_config(page_title="Stock Market Structure V36",layout="wide")
+st.title("Stock | Market Structure V36")
 symbol_input = st.text_input("US-listed stock or ETF ticker", value=DEFAULT_SYMBOL, max_chars=16,
                              help="Enter one ticker, e.g. QQQ, AAPL, NVDA, MSFT, BRK.B").strip().upper()
 valid_symbol = bool(re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,14}", symbol_input))
@@ -461,5 +401,8 @@ def _show():
     if market_is_open and not in_market_hours():
         st.rerun(scope='app')
     if valid_symbol:
-        render_symbol(symbol_input)
+        try:
+            render_symbol(symbol_input)
+        except Exception as exc:
+            st.error(f"Dashboard error: {exc}")
 _show()
