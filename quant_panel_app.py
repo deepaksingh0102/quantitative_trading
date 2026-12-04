@@ -1,4 +1,4 @@
-"""Single-symbol Market Structure V36.2. One selected US-listed stock/ETF at a time.
+"""Single-symbol Market Structure V37. One selected US-listed stock/ETF at a time.
 Descriptive market observations only; no validated trade signals.
 """
 import os
@@ -416,10 +416,104 @@ def pattern_overlays(parts, minutes):
 def draw_patterns(fig, rows, limit):
     for r in rows[-limit:]:
         color='#059669' if r['side']==1 else '#dc2626'
-        label=r['name'].replace('_',' ').title()+f" ({r['minutes']}m)"
+        label=r['name'].replace('_',' ').title()+f" ({r['minutes']}m) | {r.get('status','Forming')}"
         for j,k,y,z in r['lines']:
             fig.add_trace(go.Scatter(x=[j,k],y=[y,z],mode='lines',line=dict(color=color,width=2,dash='dash'),hovertemplate=label+' | geometry only<extra></extra>',showlegend=False),row=1,col=1)
         fig.add_annotation(x=r['anchor'],y=r['price'],text=label,showarrow=True,arrowhead=0,ax=35,ay=-35 if r['side']==1 else 35,font=dict(size=10,color=color),bgcolor='rgba(255,255,255,.9)',bordercolor=color,row=1,col=1)
+
+
+def book_observations(parts):
+    rows=[]
+    for x in parts:
+        h,l,c,o,v=[x[k].to_numpy() for k in ['High','Low','Close','Open','Volume']]
+        atr=pd.Series(np.maximum(h-l,np.maximum(abs(h-np.r_[c[0],c[:-1]]),abs(l-np.r_[c[0],c[:-1]])))).rolling(14).mean().to_numpy()
+        mom=pd.Series(c).diff(5).to_numpy(); last={}; highs=[]; lows=[]; pending=[]; cycle=None; attempts={1:0,-1:0}; pull={1:False,-1:False}
+        for i in range(1,len(x)):
+            j=i-1
+            if j>0:
+                if h[j]>h[j-1] and h[j]>=h[i]: highs.append(j)
+                if l[j]<l[j-1] and l[j]<=l[i]: lows.append(j)
+            if i<20 or not np.isfinite(atr[i]) or atr[i]<=0: continue
+            a=atr[i]; hi=max(h[i-20:i]); lo=min(l[i-20:i]); delta=c[i]-c[i-15]; eff=abs(delta)/max(np.abs(np.diff(c[i-15:i+1])).sum(),1e-9); side=1 if delta>0 else -1
+            def emit(layer,name,d,level=None):
+                if i-last.get(name,-100)<8: return
+                last[name]=i; rows.append(dict(layer=layer,name=name,side=d,anchor=x.index[i],detected=x.index[i]+pd.Timedelta(minutes=1),price=c[i],level=level))
+            up=c[i]>hi+.15*a; dn=c[i]<lo-.15*a
+            state=('Breakout' if up or dn else 'Tight channel' if eff>=.6 else 'Broad channel' if eff>=.35 else 'Trading range')
+            if state!=cycle:
+                emit('Market cycles',state,0 if state=='Trading range' else (1 if up else -1 if dn else side)); cycle=state
+            if up or dn:
+                d=1 if up else -1; level=hi if up else lo; pending.append((i,d,level,a)); emit('Measured moves','Measured move projection',d,level+d*(hi-lo))
+            keep=[]
+            for k,d,b,aa in pending:
+                if i==k: keep.append((k,d,b,aa)); continue
+                if i-k>10: continue
+                if d*(c[i]-b)<-.15*aa: emit('Failed breaks / retests','Failed breakout',-d,b)
+                elif (l[i]<=b+.2*aa if d==1 else h[i]>=b-.2*aa) and d*(c[i]-b)>.15*aa: emit('Failed breaks / retests','Level flip / retest',d,b)
+                else: keep.append((k,d,b,aa))
+            pending=keep
+            for d in (1,-1):
+                aligned=d*(x.EMA9.iloc[i]-x.EMA20.iloc[i])>0 and d*(c[i]-x.VWAP.iloc[i])>0
+                if not aligned: attempts[d]=0; pull[d]=False; continue
+                if d*(c[i]-c[i-1])<0: pull[d]=True
+                if pull[d] and (c[i]>h[i-1] if d==1 else c[i]<l[i-1]):
+                    attempts[d]+=1; pull[d]=False
+                    if attempts[d]<=2: emit('Second entries',('High ' if d==1 else 'Low ')+str(attempts[d])+' proxy',d)
+                if (h[i]>max(h[i-10:i]) if d==1 else l[i]<min(l[i-10:i])): attempts[d]=0
+            for piv,d,vals in [(highs,-1,h),(lows,1,l)]:
+                if len(piv)>=2 and piv[-1]==j:
+                    q,r=piv[-2:];
+                    if d*(vals[r]-vals[q])<-.15*a and d*(mom[r]-mom[q])>0: emit('Momentum divergence','Bearish divergence' if d==-1 else 'Bullish divergence',d)
+                if len(piv)>=3 and piv[-1]==j:
+                    q,r,t=piv[-3:];
+                    if d*(vals[r]-vals[q])<0 and d*(vals[t]-vals[r])<0: emit('Trend exhaustion','Three-push candidate',d)
+            nearlo=l[i]<=lo+.5*a; nearhi=h[i]>=hi-.5*a; body=abs(c[i]-o[i]); rng=h[i]-l[i]
+            if rng>0:
+                if nearlo and min(c[i],o[i])-l[i]>=2*max(body,.05*a): emit('Candlesticks','Hammer candidate',1)
+                if nearhi and h[i]-max(c[i],o[i])>=2*max(body,.05*a): emit('Candlesticks','Shooting star candidate',-1)
+                if nearlo and x.BullEngulf.iloc[i]: emit('Candlesticks','Bullish engulfing',1)
+                if nearhi and x.BearEngulf.iloc[i]: emit('Candlesticks','Bearish engulfing',-1)
+                if (nearlo or nearhi) and body/rng<=.15: emit('Candlesticks','Doji at level',0)
+                if i>=2 and abs(c[i-1]-o[i-1])<.3*a:
+                    if nearlo and c[i-2]<o[i-2] and c[i]>o[i] and c[i]>(c[i-2]+o[i-2])/2: emit('Candlesticks','Morning star proxy',1)
+                    if nearhi and c[i-2]>o[i-2] and c[i]<o[i] and c[i]<(c[i-2]+o[i-2])/2: emit('Candlesticks','Evening star proxy',-1)
+            if v[i]>2*np.mean(v[i-20:i]) and abs(c[i]-x.VWAP.iloc[i])>3*a: emit('Volume / volatility','Volume climax',0)
+            if i>=29 and atr[i]<.8*atr[i-15]: emit('Volume / volatility','ATR compression',0)
+            if np.mean(v[i-2:i+1])>1.5*np.mean(v[i-17:i-2]) and abs(c[i]-c[i-3])<.5*a: emit('Volume / volatility','Volume-price divergence proxy',0)
+            if len(highs)>=3 and len(lows)>=3 and highs[-1]==j:
+                if all(np.diff(h[highs[-3:]])>0) and all(np.diff(l[lows[-3:]])>0): emit('Market cycles','Rising staircase proxy',1)
+                if all(np.diff(h[highs[-3:]])<0) and all(np.diff(l[lows[-3:]])<0): emit('Market cycles','Falling staircase proxy',-1)
+    return rows
+
+
+def lifecycle(rows,parts):
+    for r in rows:
+        r['status']='Forming'; r['confirmed']=None; r['sustained']=None
+        part=next((p for p in parts if r['anchor'] in p.index),None)
+        if part is None or not r['lines']: continue
+        d=r['side']; lines=r['lines']; line=lines[-1] if ('double' in r['name'] or 'shoulders' in r['name']) else lines[0 if d==1 else 1]
+        t0,t1,y0,y1=line; slope=(y1-y0)/max((t1-t0).total_seconds(),60); boundary=y1+slope*(r['detected']-pd.Timedelta(minutes=r['minutes'])-t1).total_seconds(); r['boundary']=boundary
+        past=part.loc[part.index<r['detected']]; a=float((past.High-past.Low).tail(14).mean()); future=part.loc[part.index>=r['detected']].iloc[:45]; count=0
+        if not np.isfinite(a) or a<=0: continue
+        for t,b in future.iterrows():
+            move=d*(b.Close-boundary)
+            if r['confirmed'] is None:
+                if move>.15*a: r['confirmed']=t+pd.Timedelta(minutes=1); r['status']='Confirmed'
+            elif move<-.15*a: r['status']='Failed'; break
+            else:
+                count=count+1 if move>.25*a else 0
+                if count>=3 and r['sustained'] is None: r['sustained']=t+pd.Timedelta(minutes=1); r['status']='Sustained'
+        if len(future)==45 and r['status']=='Forming': r['status']='Expired'
+        elif len(future)<45 and part is not parts[-1] and r['status'] in ('Forming','Confirmed','Sustained'): r['status']='Interrupted by gap'
+    return rows
+
+
+def draw_book(fig,rows,limit):
+    for r in rows[-limit:]:
+        color='#16836c' if r['side']==1 else '#dc2626' if r['side']==-1 else '#64748b'
+        fig.add_trace(go.Scatter(x=[r['anchor']],y=[r['price']],mode='markers',marker=dict(size=8,color=color,symbol='circle-open'),text=[r['name']],hovertemplate='%{text}<extra></extra>',showlegend=False),row=1,col=1)
+        fig.add_annotation(x=r['anchor'],y=r['price'],text=r['name'],showarrow=True,arrowhead=0,ax=0,ay=-25 if r['side']>=0 else 25,font=dict(size=10,color=color),row=1,col=1)
+        if r['level'] is not None: fig.add_trace(go.Scatter(x=[r['anchor'],r['anchor']+pd.Timedelta(minutes=5)],y=[r['level']]*2,mode='lines',line=dict(color=color,dash='dot'),showlegend=False),row=1,col=1)
 
 
 def render_symbol(symbol):
@@ -446,20 +540,28 @@ def render_symbol(symbol):
     patterns=[]
     if show_patterns:
         patterns=sorted([r for n in pattern_frames for r in pattern_overlays(parts,int(n))],key=lambda r:r['detected'])
+        lifecycle(patterns,parts)
         draw_patterns(fig,patterns,pattern_limit)
+    book_rows=book_observations(parts)
+    selected=[r for r in book_rows if r["layer"] in book_layers]
+    draw_book(fig,selected,book_limit)
     st.plotly_chart(fig,use_container_width=True,key=f'chart_{symbol}',config={'scrollZoom':True,'displaylogo':False})
     st.caption('EMA9: amber | EMA20: blue | VWAP: purple | Diamond: structural confirmation (research only)')
     st.subheader('Reversal research')
     if events.empty: st.write('No exhaustion candidate in this session.')
     else:
         st.dataframe(events.tail(8).iloc[::-1][['Detected ET','Original trend','Reversal watch','Status','Confirmed ET','Outcome','Net bps']],hide_index=True,use_container_width=True)
-        st.download_button('Export research events',events.to_csv(index=False),f'{symbol}_v36_1_events.csv')
+        st.download_button('Export research events',events.to_csv(index=False),f'{symbol}_v37_events.csv')
     with st.expander('Chart pattern history'):
         if patterns:
-            table=pd.DataFrame([{ 'Detected ET':r['detected'], 'Pattern':r['name'].replace('_',' ').title(), 'Timeframe':f"{r['minutes']}m", 'Status':'Geometry observed (unconfirmed)'} for r in patterns])
+            table=pd.DataFrame([{ 'Detected ET':r['detected'], 'Pattern':r['name'].replace('_',' ').title(), 'Timeframe':f"{r['minutes']}m", 'Status':r['status'], 'Confirmed ET':r['confirmed'], 'Sustained ET':r['sustained']} for r in patterns])
             st.dataframe(table.iloc[::-1],hide_index=True,use_container_width=True)
         else: st.caption('No qualifying patterns in selected timeframes, or overlays disabled.')
         st.caption('Historical geometry observations; dashed lines are fitted guides, not confirmed breakout levels or trade signals.')
+    with st.expander('Book-inspired observations'):
+        if selected:
+            table=pd.DataFrame(selected); st.dataframe(table.iloc[::-1],hide_index=True,use_container_width=True)
+            st.download_button('Export observations',table.to_csv(index=False),f'{symbol}_v37_observations.csv')
     with st.expander('Data quality'):
         st.write({'Missing minutes through last received bar':len(missing),'Contiguous segments':len(parts),'Latest uninterrupted candles':len(latest),'Delayed data':bool(stale),'VWAP incomplete':incomplete})
         if incomplete: st.write([t.strftime('%H:%M ET') for t in missing])
@@ -467,8 +569,8 @@ def render_symbol(symbol):
     with st.expander('Research measurements'):
         st.write({k: round(float(v),3) for k,v in metrics.items()});st.caption('ATR ratio, recent volume acceleration and directional efficiency are descriptive only. Trade simulation uses 4 bps costs, 1 ATR stop, 2R target, 30-minute timeout; overlapping events are not independent.')
 
-st.set_page_config(page_title="Stock Market Structure V36.2",layout="wide")
-st.title("Stock | Market Structure V36.2")
+st.set_page_config(page_title="Stock Market Structure V37",layout="wide")
+st.title("Stock | Market Structure V37")
 symbol_input = st.text_input("US-listed stock or ETF ticker", value=DEFAULT_SYMBOL, max_chars=16,
                              help="Enter one ticker, e.g. QQQ, AAPL, NVDA, MSFT, BRK.B").strip().upper()
 valid_symbol = bool(re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,14}", symbol_input))
@@ -477,6 +579,9 @@ if not valid_symbol:
 show_patterns=st.toggle('Show chart patterns',value=True)
 pattern_frames=st.multiselect('Pattern timeframes (minutes)',[1,5],default=[1]) if show_patterns else []
 pattern_limit=st.selectbox('Maximum patterns on chart',[3,5,10],index=1) if show_patterns else 5
+with st.expander('Price action layers'):
+    book_layers=st.multiselect('Chart layers',['Market cycles','Second entries','Failed breaks / retests','Candlesticks','Momentum divergence','Trend exhaustion','Volume / volatility','Measured moves'],default=['Market cycles','Failed breaks / retests','Trend exhaustion'])
+    book_limit=st.selectbox('Maximum price action labels',[3,5,10,20],index=1)
 live=st.toggle("Live updates",value=True)
 refresh_secs=st.selectbox("Refresh interval (seconds)",[30,60,120],index=1)
 if st.button("Refresh selected symbol now", disabled=not valid_symbol):
