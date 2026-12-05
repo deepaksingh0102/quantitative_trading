@@ -1,4 +1,4 @@
-"""Single-symbol Market Structure V37. One selected US-listed stock/ETF at a time.
+"""Single-symbol Market Structure V37 (Video-Enhanced). One selected US-listed stock/ETF at a time.
 Descriptive market observations only; no validated trade signals.
 """
 import os
@@ -25,7 +25,6 @@ def _secrets() -> tuple[str, str, str]:
             v = st.secrets.get(name, default)
         except Exception:
             v = default
-        import os
         return str(os.environ.get(name, v) or default)
     return (_get("APCA_API_KEY_ID"), _get("APCA_API_SECRET_KEY"),
             _get("ALPACA_FEED", "sip") or "sip")
@@ -49,7 +48,6 @@ def alpaca_get(path: str, params: dict, tries: int = 4) -> dict:
 
 
 def _bucket(live: bool, refresh_secs: int) -> int:
-    # New minute forces a fresh fetch; short TTL allows refresh within the minute.
     base = int(time.time() // 60) if live and in_market_hours() else 0
     try:
         nonce = st.session_state.get("refresh_nonce", 0)
@@ -61,9 +59,7 @@ def _bucket(live: bool, refresh_secs: int) -> int:
 @st.cache_data(show_spinner=False, ttl=20, max_entries=8)
 def fetch_bars_1m(symbol: str, bucket: int = 0,
                   days: int = LOAD_DAYS) -> pd.DataFrame:
-    """Last `days` calendar days of 1-minute bars, regular hours only
-    (09:30-16:00 ET), paginated. Same fetch as the price-action
-    charting app."""
+    """Last `days` calendar days of 1-minute bars, regular hours only (09:30-16:00 ET)."""
     _, _, feed = _secrets()
     start = (datetime.now(ET) - timedelta(days=days)).strftime(
         "%Y-%m-%dT00:00:00Z")
@@ -88,7 +84,7 @@ def fetch_bars_1m(symbol: str, bucket: int = 0,
     df = df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
     df = df.sort_index()
     mins = df.index.hour * 60 + df.index.minute
-    df = df[(mins >= 570) & (mins < 960)]          # 09:30 <= t < 16:00 ET
+    df = df[(mins >= 570) & (mins < 960)]
     df = df[~df.index.duplicated(keep="last")]
     cal = xc.get_calendar('XNYS')
     parts = []
@@ -100,8 +96,6 @@ def fetch_bars_1m(symbol: str, bucket: int = 0,
 
 
 def session_vwap(df5: pd.DataFrame) -> pd.Series:
-    """Session-anchored VWAP on 5-min bars (the resampled
-    approximation, same as the charting app's add_indicators)."""
     tp = (df5["High"] + df5["Low"] + df5["Close"]) / 3.0
     dates = df5.index.date
     pv = (tp * df5["Volume"]).groupby(dates).cumsum()
@@ -116,7 +110,6 @@ def in_market_hours(now: datetime | None = None) -> bool:
     mins = now.hour * 60 + now.minute
     if not 570 <= mins < 960:
         return False
-    # If available, respect NYSE holidays and early closes.
     try:
         import exchange_calendars as xcals
         cal = xcals.get_calendar('XNYS')
@@ -126,11 +119,10 @@ def in_market_hours(now: datetime | None = None) -> bool:
         close_utc = cal.session_close(session)
         return pd.Timestamp(now).tz_convert('UTC') < close_utc
     except (ImportError, KeyError, ValueError, TypeError, AttributeError):
-        return False  # fail closed if calendar unavailable
+        return False
 
 
 def completed_1m(df1: pd.DataFrame, asof=None) -> pd.DataFrame:
-    """Use only completed 1-minute Alpaca candles, including in live mode."""
     if df1.empty:
         return df1.copy()
     now = pd.Timestamp(asof or datetime.now(ET))
@@ -143,14 +135,12 @@ def completed_1m(df1: pd.DataFrame, asof=None) -> pd.DataFrame:
 
 def price_action_features(df5: pd.DataFrame, prev: pd.DataFrame | None = None,
                           opening_minutes: int = 15, bar_minutes: int = 5) -> pd.DataFrame:
-    """All indicators use only information known at each completed bar."""
     x = df5.copy()
     if x.empty:
         return x
     x['EMA9'] = x.Close.ewm(span=9, adjust=False).mean()
     x['EMA20'] = x.Close.ewm(span=20, adjust=False).mean()
     x['VWAP'] = session_vwap(x)
-    # Previous completed five-minute bars only; never use future volume.
     x['RVOL20'] = x.Volume / x.Volume.shift(1).rolling(20, min_periods=10).mean().replace(0, np.nan)
     x['Range'] = x.High - x.Low
     x['Body'] = (x.Close - x.Open).abs()
@@ -169,7 +159,6 @@ def price_action_features(df5: pd.DataFrame, prev: pd.DataFrame | None = None,
     x['ORHigh'] = np.nan
     x['ORLow'] = np.nan
     if len(x) >= n:
-        # Opening range only becomes available after its last candle closes.
         x.loc[x.index[n-1]:, 'ORHigh'] = float(x.High.iloc[:n].max())
         x.loc[x.index[n-1]:, 'ORLow'] = float(x.Low.iloc[:n].min())
     x['ORBreakUp'] = (x.Close > x.ORHigh) & (x.Close.shift(1) <= x.ORHigh) & (x.index >= x.index[min(n,len(x)-1)])
@@ -184,11 +173,6 @@ def price_action_features(df5: pd.DataFrame, prev: pd.DataFrame | None = None,
 
 
 def clean_price_chart(sym: str, x: pd.DataFrame) -> go.Figure:
-    """Price-action style: readable candles, session shading, volume, profile.
-
-    Profile is an approximate OHLC typical-price/volume histogram, NOT a
-    trade-at-price volume profile. It uses only completed session candles.
-    """
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
                         row_heights=[0.78, 0.22], vertical_spacing=0.035)
     fig.add_trace(go.Candlestick(
@@ -203,7 +187,6 @@ def clean_price_chart(sym: str, x: pd.DataFrame) -> go.Figure:
     fig.add_trace(go.Bar(x=x.index,y=x.Volume,name='Volume',
         marker_color=np.where(up,'rgba(22,163,74,.72)','rgba(220,38,38,.72)'),
         hovertemplate='Volume: %{y:,.0f}<extra></extra>',showlegend=False),row=2,col=1)
-    # Opening-drive / midday / final-hour shading mirrors the price-action app.
     day=x.index[-1].date()
     tz=x.index.tz
     for start,end,label,color in [
@@ -217,7 +200,6 @@ def clean_price_chart(sym: str, x: pd.DataFrame) -> go.Figure:
                           line_width=0,layer='below',row=1,col=1)
             fig.add_annotation(x=t0+(t1-t0)/2,y=1.0,xref='x',yref='paper',
                 text=label,showarrow=False,font=dict(size=10,color='#64748b'),yanchor='top')
-    # In-range previous-day/opening-range reference levels, with compact labels.
     low=float(x.Low.min()); high=float(x.High.max())
     levels=dict(x.attrs.get('prior_levels',{}))
     if x.ORHigh.notna().any():
@@ -254,28 +236,40 @@ def clean_price_chart(sym: str, x: pd.DataFrame) -> go.Figure:
 
 
 def v33_market_state(x):
-    if len(x) < 25:
-        return {'state':'WARMING UP','detail':'Need 25 completed candles','direction':0}
+    """4-Regime Market Filter (Bull/Bear x Volatile/Quiet) + Transition."""
+    if len(x) < 30:
+        return {'state':'WARMING UP','detail':'Need 30 completed candles','direction':0, 'atr':0.0, 'playbook':'Wait for data'}
     r=x.iloc[-1]
     c=float(r.Close); e9=float(r.EMA9); e20=float(r.EMA20); vw=float(r.VWAP)
-    atr=float((x.High-x.Low).tail(14).mean())
+    rng = x.High - x.Low
+    atr=float(rng.tail(14).mean())
+    prev_atr=float(rng.iloc[-29:-15].mean()) if len(x) >= 30 else atr
+    volatile = (atr / prev_atr) >= 1.0 if prev_atr > 0 else True
+    vol_label = 'VOLATILE' if volatile else 'QUIET'
     slope=float(x.EMA20.iloc[-1]-x.EMA20.iloc[-6])
     high6=float(x.High.iloc[-7:-1].max()); low6=float(x.Low.iloc[-7:-1].min())
     bull=c>vw and e9>e20 and slope>0
     bear=c<vw and e9<e20 and slope<0
-    state='UPTREND' if bull else 'DOWNTREND' if bear else 'TRANSITION / RANGE'
+    if bull:
+        state = f'BULL {vol_label}'
+        playbook = 'Favor pullbacks & breakouts' if volatile else 'Favor supply/demand zones'
+    elif bear:
+        state = f'BEAR {vol_label}'
+        playbook = 'Favor pullbacks & breakdowns' if volatile else 'Favor supply/demand zones'
+    else:
+        state = f'TRANSITION ({vol_label})'
+        playbook = 'Sit out or trade range extremes'
     direction=1 if bull else -1 if bear else 0
     detail=(f'Close ${c:.2f} | VWAP ${vw:.2f} | EMA9 ${e9:.2f} | EMA20 ${e20:.2f} | '
-            f'Prior 6m high ${high6:.2f}, low ${low6:.2f} | mean 14-bar range ${atr:.2f}')
-    return {'state':state,'detail':detail,'direction':direction}
-
+            f'Prior 6m high ${high6:.2f}, low ${low6:.2f} | 14-bar ATR ${atr:.2f}')
+    return {'state':state,'detail':detail,'direction':direction, 'atr':atr, 'playbook':playbook}
 
 
 def fit(x,y):
     z=x-x.mean(); s=np.dot(z,y)/np.dot(z,z); return s,y.mean()-s*x.mean()
 
+
 def geometry(a, atr):
-    # completed 12-bar window; extrema confirmed by one bar on either side
     h,l,c=a[:,1],a[:,2],a[:,3]; n=len(a); out=[]
     if n<12 or not np.isfinite(atr) or atr<=0:return out
     x=np.arange(n); ph=np.where((h[1:-1]>h[:-2])&(h[1:-1]>=h[2:]))[0]+1; pl=np.where((l[1:-1]<l[:-2])&(l[1:-1]<=l[2:]))[0]+1
@@ -289,7 +283,6 @@ def geometry(a, atr):
             if contract and abs(sl)<=.05*atr and sh<-.06*atr:out.append(('descending_triangle',-1))
             if contract and sh>.03*atr and sl>sh+.03*atr:out.append(('rising_wedge',-1))
             if contract and sl<-.03*atr and sh<sl-.03*atr:out.append(('falling_wedge',1))
-    # flags: initial impulse, then shallow countertrend channel
     pole=c[4]-c[0]; xx=np.arange(7); sh=np.dot(xx-3,h[5:])/28; sl=np.dot(xx-3,l[5:])/28
     if abs(pole)>=2*atr and abs(sh-sl)<.15*atr:
         if pole>0 and sh<0 and sl<0 and c[4]-min(l[5:])<=.65*pole:out.append(('bull_flag',1))
@@ -304,8 +297,7 @@ def geometry(a, atr):
     return out
 
 
-def research_events(x, cost=4.0):
-    # Phase 5 exhaustion and Phase 8 five-bar confirmation, unchanged thresholds.
+def research_events(x, cost=4.0, rr_target=3.0, risk_pct=1.0, regime="UNKNOWN"):
     c,h,l,o,v=[x[k] for k in ['Close','High','Low','Open','Volume']]
     atr=pd.concat([h-l,(h-c.shift()).abs(),(l-c.shift()).abs()],axis=1).max(axis=1).rolling(14).mean().shift()
     mac=x.EMA9-x.EMA20; hist=mac-mac.ewm(span=9,adjust=False).mean()
@@ -328,9 +320,21 @@ def research_events(x, cost=4.0):
             side=-d; boundary=min(l.iloc[i-5:i]) if d==1 else max(h.iloc[i-5:i]); j=None
             for k in range(i+1,min(i+16,len(x))):
                 if side*(c.iloc[k]-boundary)>.15*at: j=k;break
-            row={'Detected ET':x.index[i]+pd.Timedelta(minutes=1),'Original trend':'UP' if d==1 else 'DOWN','Reversal watch':'DOWN' if d==1 else 'UP','Level':boundary,'ATR':at,'Status':'Confirmed structure' if j is not None else ('Expired' if len(x)>i+15 else 'Watching'),'Confirmed ET':x.index[j]+pd.Timedelta(minutes=1) if j is not None else pd.NaT,'Delay min':j-i if j is not None else np.nan,'Net bps':np.nan,'Outcome':'Not entered'}
+            row={
+                'Detected ET':x.index[i]+pd.Timedelta(minutes=1),
+                'Regime':regime,
+                'Original trend':'UP' if d==1 else 'DOWN',
+                'Reversal watch':'DOWN' if d==1 else 'UP',
+                'Level':boundary,'ATR':at,
+                'Risk %':risk_pct,'R:R Target':f'1:{rr_target:.1f}',
+                'Status':'Confirmed structure' if j is not None else ('Expired' if len(x)>i+15 else 'Watching'),
+                'Confirmed ET':x.index[j]+pd.Timedelta(minutes=1) if j is not None else pd.NaT,
+                'Delay min':j-i if j is not None else np.nan,
+                'Net bps':np.nan,'Outcome':'Not entered','Journal Prompt':'Wait / No entry'
+            }
             if j is not None and j+1<len(x):
-                en=j+1; entry=a[en,0]; stop=entry-side*at; target=entry+side*2*at; row.update({'Entry ET':x.index[en],'Entry':entry,'Stop':stop,'Target':target,'Outcome':'Pending'})
+                en=j+1; entry=a[en,0]; stop=entry-side*at; target=entry+side*rr_target*at
+                row.update({'Entry ET':x.index[en],'Entry':entry,'Stop':stop,'Target':target,'Outcome':'Pending'})
                 for k in range(en,min(en+30,len(x))):
                     op,hh,ll,cl,_=a[k]; adverse=ll if side==1 else hh; favorable=hh if side==1 else ll
                     if side*(op-stop)<=0: px=op; reason='Stop'
@@ -339,13 +343,14 @@ def research_events(x, cost=4.0):
                     elif side*(favorable-target)>=0: px=target; reason='Target'
                     elif k==en+29: px=cl; reason='Timeout'
                     else: continue
-                    row.update({'Outcome':reason,'Net bps':side*(px-entry)/entry*10000-cost,'Exit ET':x.index[k]+pd.Timedelta(minutes=1)});break
+                    net_bps = side*(px-entry)/entry*10000-cost
+                    prompt = 'Replicate setup' if net_bps > 0 else 'Review loss / prevent repeat'
+                    row.update({'Outcome':reason,'Net bps':net_bps,'Exit ET':x.index[k]+pd.Timedelta(minutes=1),'Journal Prompt':prompt});break
             rows.append(row)
     return pd.DataFrame(rows), {'compression':comp.iloc[-1], 'acceleration':accel.iloc[-1], 'efficiency':eff.iloc[-1]}
 
 
 def gap_segments(day, prev=None):
-    """Reset rolling features at gaps; preserve observed session VWAP."""
     groups = day.index.to_series().diff().ne(pd.Timedelta(minutes=1)).cumsum()
     parts = [price_action_features(g, prev, bar_minutes=1) for _, g in day.groupby(groups)]
     x = pd.concat(parts)
@@ -366,10 +371,10 @@ def complete_five(bars):
     return agg.loc[counts.eq(5)].dropna()
 
 
-def gap_research(parts):
+def gap_research(parts, rr_target=3.0, risk_pct=1.0, regime="UNKNOWN"):
     frames=[]; metrics={}
     for i, part in enumerate(parts):
-        events, metrics = research_events(part)
+        events, metrics = research_events(part, rr_target=rr_target, risk_pct=risk_pct, regime=regime)
         if not events.empty:
             if i < len(parts)-1:
                 events.loc[events.Status.eq('Watching'),'Status']='Interrupted by gap'
@@ -380,7 +385,6 @@ def gap_research(parts):
 
 
 def pattern_overlays(parts, minutes):
-    """Replay completed windows; retain first detection of overlapping same-type geometry."""
     rows=[]
     for part in parts:
         bars=part[['Open','High','Low','Close','Volume']]
@@ -527,10 +531,26 @@ def render_symbol(symbol):
     missing=pd.date_range(opening,day.index[-1],freq="min").difference(day.index)
     incomplete=bool(len(missing))
     stale=in_market_hours() and (pd.Timestamp.now(tz=ET)-end).total_seconds()>120
-    a,b,c=st.columns(3);a.metric(symbol,f'${last.Close:.2f}');b.metric('Market context',v33_market_state(latest)['state'] + ('*' if incomplete else ''));c.metric('Last completed ET',end.strftime('%b %d %H:%M'))
+
+    mkt = v33_market_state(latest)
+    a,b,c=st.columns(3)
+    a.metric(symbol,f'${last.Close:.2f}')
+    b.metric('4-Regime Filter', mkt['state'] + ('*' if incomplete else ''), help=mkt['playbook'])
+    c.metric('Last completed ET',end.strftime('%b %d %H:%M'))
+    st.caption(f"Regime Playbook: {mkt['playbook']} | {mkt['detail']}")
+
+    # Mechanical 1% Risk & Position Sizing Panel
+    atr_val = mkt['atr']
+    dollar_risk = account_size * (risk_pct / 100.0)
+    shares = int(dollar_risk // atr_val) if atr_val > 0 else 0
+    r1, r2, r3 = st.columns(3)
+    r1.metric('1% Risk Budget', f'${dollar_risk:,.2f}')
+    r2.metric('Suggested Size (1-ATR Stop)', f'{shares} shares')
+    r3.metric(f'Target ({rr_target:.1f}R)', f'+${rr_target * atr_val:.2f}/sh' if atr_val > 0 else 'N/A')
+
     if stale: st.warning('Delayed data: research observations may be stale.')
     fig=clean_price_chart(symbol,x)
-    events, metrics=gap_research(parts)
+    events, metrics=gap_research(parts, rr_target=rr_target, risk_pct=risk_pct, regime=mkt['state'])
     if incomplete:
         st.caption(f'Data gaps: {len(missing)} minute(s). VWAP and trend context use available data only; details below.')
     if not events.empty:
@@ -547,11 +567,11 @@ def render_symbol(symbol):
     draw_book(fig,selected,book_limit)
     st.plotly_chart(fig,use_container_width=True,key=f'chart_{symbol}',config={'scrollZoom':True,'displaylogo':False})
     st.caption('EMA9: amber | EMA20: blue | VWAP: purple | Diamond: structural confirmation (research only)')
-    st.subheader('Reversal research')
+    st.subheader('Reversal research & Trade Journal')
     if events.empty: st.write('No exhaustion candidate in this session.')
     else:
-        st.dataframe(events.tail(8).iloc[::-1][['Detected ET','Original trend','Reversal watch','Status','Confirmed ET','Outcome','Net bps']],hide_index=True,use_container_width=True)
-        st.download_button('Export research events',events.to_csv(index=False),f'{symbol}_v37_events.csv')
+        st.dataframe(events.tail(8).iloc[::-1][['Detected ET','Regime','Original trend','Reversal watch','Status','Outcome','Net bps','Journal Prompt']],hide_index=True,use_container_width=True)
+        st.download_button('Export Trade Journal CSV',events.to_csv(index=False),f'{symbol}_v37_journal.csv')
     with st.expander('Chart pattern history'):
         if patterns:
             table=pd.DataFrame([{ 'Detected ET':r['detected'], 'Pattern':r['name'].replace('_',' ').title(), 'Timeframe':f"{r['minutes']}m", 'Status':r['status'], 'Confirmed ET':r['confirmed'], 'Sustained ET':r['sustained']} for r in patterns])
@@ -567,7 +587,8 @@ def render_symbol(symbol):
         if incomplete: st.write([t.strftime('%H:%M ET') for t in missing])
         st.caption('No synthetic candles. Rolling research restarts after gaps; 60 completed contiguous candles are required for exhaustion detection. VWAP uses observed session volume only.')
     with st.expander('Research measurements'):
-        st.write({k: round(float(v),3) for k,v in metrics.items()});st.caption('ATR ratio, recent volume acceleration and directional efficiency are descriptive only. Trade simulation uses 4 bps costs, 1 ATR stop, 2R target, 30-minute timeout; overlapping events are not independent.')
+        st.write({k: round(float(v),3) for k,v in metrics.items()});st.caption(f'ATR ratio, recent volume acceleration and directional efficiency are descriptive only. Trade simulation uses 4 bps costs, 1 ATR stop, {rr_target:.1f}R target, 30-minute timeout; overlapping events are not independent.')
+
 
 st.set_page_config(page_title="Stock Market Structure V37",layout="wide")
 st.title("Stock | Market Structure V37")
@@ -576,6 +597,13 @@ symbol_input = st.text_input("US-listed stock or ETF ticker", value=DEFAULT_SYMB
 valid_symbol = bool(re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,14}", symbol_input))
 if not valid_symbol:
     st.error("Enter one valid US-listed ticker symbol (letters, numbers, dot or hyphen).")
+
+with st.expander('Mechanical Risk & Position Sizing', expanded=False):
+    rc1, rc2, rc3 = st.columns(3)
+    account_size = rc1.number_input("Account Size ($)", min_value=1000.0, value=100000.0, step=5000.0)
+    risk_pct = rc2.number_input("Risk per Trade (%)", min_value=0.1, max_value=5.0, value=1.0, step=0.25)
+    rr_target = rc3.selectbox("Target R:R Ratio", [2.0, 3.0, 4.0], index=1)
+
 show_patterns=st.toggle('Show chart patterns',value=True)
 pattern_frames=st.multiselect('Pattern timeframes (minutes)',[1,5],default=[1]) if show_patterns else []
 pattern_limit=st.selectbox('Maximum patterns on chart',[3,5,10],index=1) if show_patterns else 5
