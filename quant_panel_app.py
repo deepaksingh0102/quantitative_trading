@@ -1,4 +1,4 @@
-"""Single-symbol Market Structure V37 (Video-Enhanced). One selected US-listed stock/ETF at a time.
+"""Single-symbol Market Structure V37 (SMC + Video-Enhanced). One selected US-listed stock/ETF at a time.
 Descriptive market observations only; no validated trade signals.
 """
 import os
@@ -18,6 +18,7 @@ ET = ZoneInfo("America/New_York")
 ALPACA_BASE = "https://data.alpaca.markets/v2"
 DEFAULT_SYMBOL = "QQQ"
 LOAD_DAYS = 7
+
 
 def _secrets() -> tuple[str, str, str]:
     def _get(name, default=""):
@@ -144,8 +145,8 @@ def price_action_features(df5: pd.DataFrame, prev: pd.DataFrame | None = None,
     x['RVOL20'] = x.Volume / x.Volume.shift(1).rolling(20, min_periods=10).mean().replace(0, np.nan)
     x['Range'] = x.High - x.Low
     x['Body'] = (x.Close - x.Open).abs()
-    x['UpperWick'] = x.High - x[['Open','Close']].max(axis=1)
-    x['LowerWick'] = x[['Open','Close']].min(axis=1) - x.Low
+    x['UpperWick'] = x.High - x[['Open', 'Close']].max(axis=1)
+    x['LowerWick'] = x[['Open', 'Close']].min(axis=1) - x.Low
     x['Doji'] = (x.Range > 0) & (x.Body / x.Range.replace(0, np.nan) <= .15)
     x['BullEngulf'] = ((x.Close > x.Open) & (x.Close.shift(1) < x.Open.shift(1)) &
                        (x.Open <= x.Close.shift(1)) & (x.Close >= x.Open.shift(1)))
@@ -153,22 +154,22 @@ def price_action_features(df5: pd.DataFrame, prev: pd.DataFrame | None = None,
                        (x.Open >= x.Close.shift(1)) & (x.Close <= x.Open.shift(1)))
     x['HHHL'] = (x.High > x.High.shift(1)) & (x.Low > x.Low.shift(1))
     x['LLLH'] = (x.High < x.High.shift(1)) & (x.Low < x.Low.shift(1))
-    x['BullReject'] = (x.Range > 0) & (x.LowerWick >= 2*x.Body) & (x.Close >= x.Open)
-    x['BearReject'] = (x.Range > 0) & (x.UpperWick >= 2*x.Body) & (x.Close <= x.Open)
+    x['BullReject'] = (x.Range > 0) & (x.LowerWick >= 2 * x.Body) & (x.Close >= x.Open)
+    x['BearReject'] = (x.Range > 0) & (x.UpperWick >= 2 * x.Body) & (x.Close <= x.Open)
     n = max(1, opening_minutes // bar_minutes)
     x['ORHigh'] = np.nan
     x['ORLow'] = np.nan
     if len(x) >= n:
-        x.loc[x.index[n-1]:, 'ORHigh'] = float(x.High.iloc[:n].max())
-        x.loc[x.index[n-1]:, 'ORLow'] = float(x.Low.iloc[:n].min())
-    x['ORBreakUp'] = (x.Close > x.ORHigh) & (x.Close.shift(1) <= x.ORHigh) & (x.index >= x.index[min(n,len(x)-1)])
-    x['ORBreakDown'] = (x.Close < x.ORLow) & (x.Close.shift(1) >= x.ORLow) & (x.index >= x.index[min(n,len(x)-1)])
+        x.loc[x.index[n - 1]:, 'ORHigh'] = float(x.High.iloc[:n].max())
+        x.loc[x.index[n - 1]:, 'ORLow'] = float(x.Low.iloc[:n].min())
+    x['ORBreakUp'] = (x.Close > x.ORHigh) & (x.Close.shift(1) <= x.ORHigh) & (x.index >= x.index[min(n, len(x) - 1)])
+    x['ORBreakDown'] = (x.Close < x.ORLow) & (x.Close.shift(1) >= x.ORLow) & (x.index >= x.index[min(n, len(x) - 1)])
     x['VWAPCrossUp'] = (x.Close > x.VWAP) & (x.Close.shift(1) <= x.VWAP.shift(1))
     x['VWAPCrossDown'] = (x.Close < x.VWAP) & (x.Close.shift(1) >= x.VWAP.shift(1))
     if prev is not None and not prev.empty:
-        x.attrs['prior_levels'] = {'PDH':float(prev.High.max()),
-                                   'PDL':float(prev.Low.min()),
-                                   'PDC':float(prev.Close.iloc[-1])}
+        x.attrs['prior_levels'] = {'PDH': float(prev.High.max()),
+                                   'PDL': float(prev.Low.min()),
+                                   'PDC': float(prev.Close.iloc[-1])}
     return x
 
 
@@ -179,77 +180,94 @@ def clean_price_chart(sym: str, x: pd.DataFrame) -> go.Figure:
         x=x.index, open=x.Open, high=x.High, low=x.Low, close=x.Close,
         name='Price', increasing_line_color='#16a34a',
         decreasing_line_color='#dc2626', showlegend=False), row=1, col=1)
-    for col, color in [('EMA9','#f59e0b'),('EMA20','#2563eb'),('VWAP','#7c3aed')]:
+    for col, color in [('EMA9', '#f59e0b'), ('EMA20', '#2563eb'), ('VWAP', '#7c3aed')]:
         fig.add_trace(go.Scatter(x=x.index, y=x[col], name=col,
-            mode='lines', line=dict(color=color, width=1.7),
-            hovertemplate=col+': %{y:.2f}<extra></extra>', showlegend=False),row=1,col=1)
-    up=x.Close>=x.Open
-    fig.add_trace(go.Bar(x=x.index,y=x.Volume,name='Volume',
-        marker_color=np.where(up,'rgba(22,163,74,.72)','rgba(220,38,38,.72)'),
-        hovertemplate='Volume: %{y:,.0f}<extra></extra>',showlegend=False),row=2,col=1)
-    day=x.index[-1].date()
-    tz=x.index.tz
-    for start,end,label,color in [
-        ('09:30','10:30','Opening drive','rgba(37,99,235,.055)'),
-        ('12:00','12:30','Midday','rgba(100,116,139,.055)'),
-        ('15:00','16:00','Final hour','rgba(234,88,12,.055)')]:
-        t0=pd.Timestamp(f'{day} {start}',tz=tz)
-        t1=pd.Timestamp(f'{day} {end}',tz=tz)
+                                 mode='lines', line=dict(color=color, width=1.7),
+                                 hovertemplate=col + ': %{y:.2f}<extra></extra>', showlegend=False), row=1, col=1)
+    up = x.Close >= x.Open
+    fig.add_trace(go.Bar(x=x.index, y=x.Volume, name='Volume',
+                         marker_color=np.where(up, 'rgba(22,163,74,.72)', 'rgba(220,38,38,.72)'),
+                         hovertemplate='Volume: %{y:,.0f}<extra></extra>', showlegend=False), row=2, col=1)
+    day = x.index[-1].date()
+    tz = x.index.tz
+    for start, end, label, color in [
+        ('09:30', '10:30', 'Opening drive', 'rgba(37,99,235,.055)'),
+        ('12:00', '12:30', 'Midday', 'rgba(100,116,139,.055)'),
+        ('15:00', '16:00', 'Final hour', 'rgba(234,88,12,.055)')]:
+        t0 = pd.Timestamp(f'{day} {start}', tz=tz)
+        t1 = pd.Timestamp(f'{day} {end}', tz=tz)
         if t0 <= x.index[-1]:
-            fig.add_vrect(x0=t0,x1=t1,fillcolor=color,opacity=1,
-                          line_width=0,layer='below',row=1,col=1)
-            fig.add_annotation(x=t0+(t1-t0)/2,y=1.0,xref='x',yref='paper',
-                text=label,showarrow=False,font=dict(size=10,color='#64748b'),yanchor='top')
-    low=float(x.Low.min()); high=float(x.High.max())
-    levels=dict(x.attrs.get('prior_levels',{}))
+            fig.add_vrect(x0=t0, x1=t1, fillcolor=color, opacity=1,
+                          line_width=0, layer='below', row=1, col=1)
+            fig.add_annotation(x=t0 + (t1 - t0) / 2, y=1.0, xref='x', yref='paper',
+                               text=label, showarrow=False, font=dict(size=10, color='#64748b'), yanchor='top')
+    low = float(x.Low.min())
+    high = float(x.High.max())
+    levels = dict(x.attrs.get('prior_levels', {}))
     if x.ORHigh.notna().any():
-        levels['OR High']=float(x.ORHigh.dropna().iloc[-1])
-        levels['OR Low']=float(x.ORLow.dropna().iloc[-1])
-    level_colors={'PDH':'#059669','PDL':'#dc2626','PDC':'#64748b',
-                  'OR High':'#0d9488','OR Low':'#ea580c'}
-    for label,price in levels.items():
-        if not (low-(high-low)*.08 <= price <= high+(high-low)*.08):
+        levels['OR High'] = float(x.ORHigh.dropna().iloc[-1])
+        levels['OR Low'] = float(x.ORLow.dropna().iloc[-1])
+    level_colors = {'PDH': '#059669', 'PDL': '#dc2626', 'PDC': '#64748b',
+                    'OR High': '#0d9488', 'OR Low': '#ea580c'}
+    for label, price in levels.items():
+        if not (low - (high - low) * .08 <= price <= high + (high - low) * .08):
             continue
-        fig.add_hline(y=float(price),line_dash='dash',line_width=1,
-                      line_color=level_colors.get(label,'#64748b'),opacity=.65,
-                      row=1,col=1)
-        fig.add_annotation(x=1.005,xref='paper',y=float(price),yref='y',
-            text=f'{label} {price:.2f}',showarrow=False,xanchor='left',
-            font=dict(size=9,color=level_colors.get(label,'#64748b')))
-    fig.update_layout(title=None,height=690,
-        margin=dict(l=42,r=115,t=12,b=30),
-        xaxis=dict(domain=[0,1],rangeslider_visible=False,showgrid=False),
-        xaxis2=dict(domain=[0,1],rangeslider_visible=False,
-                    tickformat='%H:%M',showgrid=False),
-        yaxis=dict(title=None,side='right',showgrid=True,
-                   gridcolor='rgba(125,125,125,.12)',tickformat='.2f'),
-        yaxis2=dict(title='Volume',showgrid=True,
-                    gridcolor='rgba(125,125,125,.08)',tickformat='~s'),
-        barmode='overlay',hovermode='x unified',dragmode='zoom',
-        showlegend=False, uirevision=f'{sym}-price-action-v36')
-    fig.update_xaxes(rangebreaks=[dict(bounds=['sat','mon']),
-                                  dict(bounds=[16,9.5],pattern='hour')])
-    fig.update_yaxes(range=[low-max((high-low)*.06,high*.0005),
-                             high+max((high-low)*.06,high*.0005)],
-                     autorange=False,row=1,col=1)
+        fig.add_hline(y=float(price), line_dash='dash', line_width=1,
+                      line_color=level_colors.get(label, '#64748b'), opacity=.65,
+                      row=1, col=1)
+        fig.add_annotation(x=1.005, xref='paper', y=float(price), yref='y',
+                           text=f'{label} {price:.2f}', showarrow=False, xanchor='left',
+                           font=dict(size=9, color=level_colors.get(label, '#64748b')))
+    fig.update_layout(title=None, height=690,
+                      margin=dict(l=42, r=115, t=12, b=30),
+                      xaxis=dict(domain=[0, 1], rangeslider_visible=False, showgrid=False),
+                      xaxis2=dict(domain=[0, 1], rangeslider_visible=False,
+                                  tickformat='%H:%M', showgrid=False),
+                      yaxis=dict(title=None, side='right', showgrid=True,
+                                 gridcolor='rgba(125,125,125,.12)', tickformat='.2f'),
+                      yaxis2=dict(title='Volume', showgrid=True,
+                                  gridcolor='rgba(125,125,125,.08)', tickformat='~s'),
+                      barmode='overlay', hovermode='x unified', dragmode='zoom',
+                      showlegend=False, uirevision=f'{sym}-price-action-v37-smc')
+    fig.update_xaxes(rangebreaks=[dict(bounds=['sat', 'mon']),
+                                  dict(bounds=[16, 9.5], pattern='hour')])
+    fig.update_yaxes(range=[low - max((high - low) * .06, high * .0005),
+                            high + max((high - low) * .06, high * .0005)],
+                     autorange=False, row=1, col=1)
     return fig
+
+
+def htf_bias(day_1m: pd.DataFrame) -> str:
+    """Multi-Timeframe (15-min) structure bias from Alpaca 1m bars."""
+    df15 = day_1m.resample('15min').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last'}).dropna()
+    if len(df15) < 4:
+        return "WARMING UP"
+    ema9 = df15.Close.ewm(span=9, adjust=False).mean().iloc[-1]
+    c = df15.Close.iloc[-1]
+    prev_h = df15.High.iloc[-2]
+    prev_l = df15.Low.iloc[-2]
+    if c > ema9 and c > prev_h:
+        return "15m BULLISH"
+    elif c < ema9 and c < prev_l:
+        return "15m BEARISH"
+    return "15m NEUTRAL"
 
 
 def v33_market_state(x):
     """4-Regime Market Filter (Bull/Bear x Volatile/Quiet) + Transition."""
     if len(x) < 30:
-        return {'state':'WARMING UP','detail':'Need 30 completed candles','direction':0, 'atr':0.0, 'playbook':'Wait for data'}
-    r=x.iloc[-1]
-    c=float(r.Close); e9=float(r.EMA9); e20=float(r.EMA20); vw=float(r.VWAP)
+        return {'state': 'WARMING UP', 'detail': 'Need 30 completed candles', 'direction': 0, 'atr': 0.0, 'playbook': 'Wait for data'}
+    r = x.iloc[-1]
+    c = float(r.Close); e9 = float(r.EMA9); e20 = float(r.EMA20); vw = float(r.VWAP)
     rng = x.High - x.Low
-    atr=float(rng.tail(14).mean())
-    prev_atr=float(rng.iloc[-29:-15].mean()) if len(x) >= 30 else atr
+    atr = float(rng.tail(14).mean())
+    prev_atr = float(rng.iloc[-29:-15].mean()) if len(x) >= 30 else atr
     volatile = (atr / prev_atr) >= 1.0 if prev_atr > 0 else True
     vol_label = 'VOLATILE' if volatile else 'QUIET'
-    slope=float(x.EMA20.iloc[-1]-x.EMA20.iloc[-6])
-    high6=float(x.High.iloc[-7:-1].max()); low6=float(x.Low.iloc[-7:-1].min())
-    bull=c>vw and e9>e20 and slope>0
-    bear=c<vw and e9<e20 and slope<0
+    slope = float(x.EMA20.iloc[-1] - x.EMA20.iloc[-6])
+    high6 = float(x.High.iloc[-7:-1].max()); low6 = float(x.Low.iloc[-7:-1].min())
+    bull = c > vw and e9 > e20 and slope > 0
+    bear = c < vw and e9 < e20 and slope < 0
     if bull:
         state = f'BULL {vol_label}'
         playbook = 'Favor pullbacks & breakouts' if volatile else 'Favor supply/demand zones'
@@ -259,95 +277,192 @@ def v33_market_state(x):
     else:
         state = f'TRANSITION ({vol_label})'
         playbook = 'Sit out or trade range extremes'
-    direction=1 if bull else -1 if bear else 0
-    detail=(f'Close ${c:.2f} | VWAP ${vw:.2f} | EMA9 ${e9:.2f} | EMA20 ${e20:.2f} | '
-            f'Prior 6m high ${high6:.2f}, low ${low6:.2f} | 14-bar ATR ${atr:.2f}')
-    return {'state':state,'detail':detail,'direction':direction, 'atr':atr, 'playbook':playbook}
+    direction = 1 if bull else -1 if bear else 0
+    detail = (f'Close ${c:.2f} | VWAP ${vw:.2f} | EMA9 ${e9:.2f} | EMA20 ${e20:.2f} | '
+              f'Prior 6m high ${high6:.2f}, low ${low6:.2f} | 14-bar ATR ${atr:.2f}')
+    return {'state': state, 'detail': detail, 'direction': direction, 'atr': atr, 'playbook': playbook}
 
 
-def fit(x,y):
-    z=x-x.mean(); s=np.dot(z,y)/np.dot(z,z); return s,y.mean()-s*x.mean()
+def smc_market_mechanics(parts: list[pd.DataFrame]) -> dict:
+    """Detect SMC concepts: BOS, CHoCH, Fair Value Gaps (FVG), Supply/Demand Zones (OB), and Liquidity Sweeps."""
+    fvgs, zones, events = [], [], []
+    for x in parts:
+        if len(x) < 20:
+            continue
+        o, h, l, c = [x[k].to_numpy() for k in ['Open', 'High', 'Low', 'Close']]
+        idx = x.index
+        atr = pd.Series(np.maximum(h - l, np.maximum(abs(h - np.r_[c[0], c[:-1]]), abs(l - np.r_[c[0], c[:-1]])))).rolling(14).mean().to_numpy()
+
+        last_sh, last_sl = None, None
+        trend = 0  # 1 = bullish, -1 = bearish
+
+        for i in range(2, len(x)):
+            a = atr[i] if np.isfinite(atr[i]) and atr[i] > 0 else (h[i] - l[i])
+            if a <= 0:
+                continue
+
+            # 1. Swing High / Swing Low confirmation (1-bar lag)
+            if i >= 3:
+                if h[i - 1] > h[i - 2] and h[i - 1] >= h[i]:
+                    last_sh = (i - 1, h[i - 1])
+                if l[i - 1] < l[i - 2] and l[i - 1] <= l[i]:
+                    last_sl = (i - 1, l[i - 1])
+
+            # 2. BOS & CHoCH
+            if last_sh and c[i] > last_sh[1]:
+                label = 'BOS' if trend == 1 else 'CHoCH'
+                events.append({'type': label, 'side': 1, 'time': idx[i], 'price': c[i], 'level': last_sh[1]})
+                trend = 1
+                last_sh = None
+            elif last_sl and c[i] < last_sl[1]:
+                label = 'BOS' if trend == -1 else 'CHoCH'
+                events.append({'type': label, 'side': -1, 'time': idx[i], 'price': c[i], 'level': last_sl[1]})
+                trend = -1
+                last_sl = None
+
+            # 3. Fair Value Gaps (3-candle imbalance)
+            if l[i] > h[i - 2] and (l[i] - h[i - 2]) >= 0.25 * a:
+                fvgs.append({'side': 1, 't0': idx[i - 2], 't1': idx[-1], 'bottom': h[i - 2], 'top': l[i]})
+            elif h[i] < l[i - 2] and (l[i - 2] - h[i]) >= 0.25 * a:
+                fvgs.append({'side': -1, 't0': idx[i - 2], 't1': idx[-1], 'bottom': h[i], 'top': l[i - 2]})
+
+            # 4. Supply & Demand Zones (Order Blocks: opposing candle before >= 1.5x ATR impulse)
+            if (c[i] - o[i]) >= 1.5 * a and c[i - 1] < o[i - 1]:
+                zones.append({'type': 'Demand', 'side': 1, 't0': idx[i - 1], 't1': idx[-1], 'bottom': l[i - 1], 'top': h[i - 1]})
+            elif (o[i] - c[i]) >= 1.5 * a and c[i - 1] > o[i - 1]:
+                zones.append({'type': 'Supply', 'side': -1, 't0': idx[i - 1], 't1': idx[-1], 'bottom': l[i - 1], 'top': h[i - 1]})
+
+            # 5. Liquidity Sweeps (wick beyond recent 10-bar extreme, close back inside)
+            if i >= 12:
+                hi10 = np.max(h[i - 10:i])
+                lo10 = np.min(l[i - 10:i])
+                if h[i] > hi10 and c[i] < hi10:
+                    events.append({'type': 'Liq Sweep', 'side': -1, 'time': idx[i], 'price': h[i], 'level': hi10})
+                elif l[i] < lo10 and c[i] > lo10:
+                    events.append({'type': 'Liq Sweep', 'side': 1, 'time': idx[i], 'price': l[i], 'level': lo10})
+
+    return {'fvgs': fvgs, 'zones': zones, 'events': events}
+
+
+def draw_smc(fig: go.Figure, smc: dict, show_fvg: bool, show_zones: bool, show_bos: bool, show_sweeps: bool, limit: int = 6):
+    if show_fvg:
+        for f in smc['fvgs'][-limit:]:
+            color = 'rgba(22, 163, 74, 0.14)' if f['side'] == 1 else 'rgba(220, 38, 38, 0.14)'
+            fig.add_shape(type='rect', x0=f['t0'], x1=f['t1'], y0=f['bottom'], y1=f['top'],
+                          fillcolor=color, line=dict(width=0), layer='below', row=1, col=1)
+    if show_zones:
+        for z in smc['zones'][-limit:]:
+            color = 'rgba(13, 148, 136, 0.18)' if z['side'] == 1 else 'rgba(234, 88, 12, 0.18)'
+            border = '#0d9488' if z['side'] == 1 else '#ea580c'
+            fig.add_shape(type='rect', x0=z['t0'], x1=z['t1'], y0=z['bottom'], y1=z['top'],
+                          fillcolor=color, line=dict(color=border, width=1, dash='dot'), layer='below', row=1, col=1)
+    filtered_events = [
+        e for e in smc['events']
+        if (show_bos and e['type'] in ('BOS', 'CHoCH')) or (show_sweeps and e['type'] == 'Liq Sweep')
+    ]
+    for e in filtered_events[-limit * 2:]:
+        color = '#059669' if e['side'] == 1 else '#dc2626'
+        symbol = 'triangle-up' if e['side'] == 1 else 'triangle-down'
+        if e['type'] == 'Liq Sweep':
+            symbol = 'x'
+        fig.add_trace(go.Scatter(
+            x=[e['time']], y=[e['price']], mode='markers+text',
+            marker=dict(symbol=symbol, size=8, color=color),
+            text=[e['type']], textposition='top center' if e['side'] == 1 else 'bottom center',
+            textfont=dict(size=9, color=color), showlegend=False,
+            hovertemplate=f"{e['type']} @ {e['price']:.2f}<extra></extra>"
+        ), row=1, col=1)
+
+
+def fit(x, y):
+    z = x - x.mean(); s = np.dot(z, y) / np.dot(z, z); return s, y.mean() - s * x.mean()
 
 
 def geometry(a, atr):
-    h,l,c=a[:,1],a[:,2],a[:,3]; n=len(a); out=[]
-    if n<12 or not np.isfinite(atr) or atr<=0:return out
-    x=np.arange(n); ph=np.where((h[1:-1]>h[:-2])&(h[1:-1]>=h[2:]))[0]+1; pl=np.where((l[1:-1]<l[:-2])&(l[1:-1]<=l[2:]))[0]+1
-    if len(ph)>=2 and len(pl)>=2:
-        sh,ih=fit(ph,h[ph]); sl,il=fit(pl,l[pl])
-        err=max(np.max(abs(h[ph]-(sh*ph+ih))),np.max(abs(l[pl]-(sl*pl+il))))
-        w0=ih-il; w1=w0+(sh-sl)*(n-1)
-        if err<=.65*atr and w0>0 and w1>0:
-            contract=w1<.8*w0
-            if contract and abs(sh)<=.05*atr and sl>.06*atr:out.append(('ascending_triangle',1))
-            if contract and abs(sl)<=.05*atr and sh<-.06*atr:out.append(('descending_triangle',-1))
-            if contract and sh>.03*atr and sl>sh+.03*atr:out.append(('rising_wedge',-1))
-            if contract and sl<-.03*atr and sh<sl-.03*atr:out.append(('falling_wedge',1))
-    pole=c[4]-c[0]; xx=np.arange(7); sh=np.dot(xx-3,h[5:])/28; sl=np.dot(xx-3,l[5:])/28
-    if abs(pole)>=2*atr and abs(sh-sl)<.15*atr:
-        if pole>0 and sh<0 and sl<0 and c[4]-min(l[5:])<=.65*pole:out.append(('bull_flag',1))
-        if pole<0 and sh>0 and sl>0 and max(h[5:])-c[4]<=-.65*pole:out.append(('bear_flag',-1))
-    for piv,v,d,opp in [(ph,h,-1,l),(pl,l,1,h)]:
-        if len(piv)>=2:
-            p,q=piv[-2:]; depth=(v[p]-min(opp[p:q+1])) if d==-1 else (max(opp[p:q+1])-v[p])
-            if q-p>=3 and abs(v[p]-v[q])<=.4*atr and depth>=1.2*atr:out.append(('double_top' if d==-1 else 'double_bottom',d))
-        if len(piv)>=3:
-            p,q,r=piv[-3:]; prominence=d*(min(v[p],v[r])-v[q]) if d==1 else v[q]-max(v[p],v[r])
-            if q-p>=2 and r-q>=2 and abs(v[p]-v[r])<=.5*atr and prominence>=.6*atr:out.append(('head_shoulders' if d==-1 else 'inverse_head_shoulders',d))
+    h, l, c = a[:, 1], a[:, 2], a[:, 3]; n = len(a); out = []
+    if n < 12 or not np.isfinite(atr) or atr <= 0:
+        return out
+    x = np.arange(n); ph = np.where((h[1:-1] > h[:-2]) & (h[1:-1] >= h[2:]))[0] + 1; pl = np.where((l[1:-1] < l[:-2]) & (l[1:-1] <= l[2:]))[0] + 1
+    if len(ph) >= 2 and len(pl) >= 2:
+        sh, ih = fit(ph, h[ph]); sl, il = fit(pl, l[pl])
+        err = max(np.max(abs(h[ph] - (sh * ph + ih))), np.max(abs(l[pl] - (sl * pl + il))))
+        w0 = ih - il; w1 = w0 + (sh - sl) * (n - 1)
+        if err <= .65 * atr and w0 > 0 and w1 > 0:
+            contract = w1 < .8 * w0
+            if contract and abs(sh) <= .05 * atr and sl > .06 * atr: out.append(('ascending_triangle', 1))
+            if contract and abs(sl) <= .05 * atr and sh < -.06 * atr: out.append(('descending_triangle', -1))
+            if contract and sh > .03 * atr and sl > sh + .03 * atr: out.append(('rising_wedge', -1))
+            if contract and sl < -.03 * atr and sh < sl - .03 * atr: out.append(('falling_wedge', 1))
+    pole = c[4] - c[0]; xx = np.arange(7); sh = np.dot(xx - 3, h[5:]) / 28; sl = np.dot(xx - 3, l[5:]) / 28
+    if abs(pole) >= 2 * atr and abs(sh - sl) < .15 * atr:
+        if pole > 0 and sh < 0 and sl < 0 and c[4] - min(l[5:]) <= .65 * pole: out.append(('bull_flag', 1))
+        if pole < 0 and sh > 0 and sl > 0 and max(h[5:]) - c[4] <= -.65 * pole: out.append(('bear_flag', -1))
+    for piv, v, d, opp in [(ph, h, -1, l), (pl, l, 1, h)]:
+        if len(piv) >= 2:
+            p, q = piv[-2:]; depth = (v[p] - min(opp[p:q + 1])) if d == -1 else (max(opp[p:q + 1]) - v[p])
+            if q - p >= 3 and abs(v[p] - v[q]) <= .4 * atr and depth >= 1.2 * atr: out.append(('double_top' if d == -1 else 'double_bottom', d))
+        if len(piv) >= 3:
+            p, q, r = piv[-3:]; prominence = d * (min(v[p], v[r]) - v[q]) if d == 1 else v[q] - max(v[p], v[r])
+            if q - p >= 2 and r - q >= 2 and abs(v[p] - v[r]) <= .5 * atr and prominence >= .6 * atr: out.append(('head_shoulders' if d == -1 else 'inverse_head_shoulders', d))
     return out
 
 
 def research_events(x, cost=4.0, rr_target=3.0, risk_pct=1.0, regime="UNKNOWN"):
-    c,h,l,o,v=[x[k] for k in ['Close','High','Low','Open','Volume']]
-    atr=pd.concat([h-l,(h-c.shift()).abs(),(l-c.shift()).abs()],axis=1).max(axis=1).rolling(14).mean().shift()
-    mac=x.EMA9-x.EMA20; hist=mac-mac.ewm(span=9,adjust=False).mean()
-    align=pd.Series(np.where((x.EMA9>x.EMA20)&(c>x.VWAP),1,np.where((x.EMA9<x.EMA20)&(c<x.VWAP),-1,0)),index=x.index)
-    age=align.groupby(align.ne(align.shift()).cumsum()).cumcount()+1
-    hi=h.shift().rolling(20).max(); lo=l.shift().rolling(20).min()
-    eff=(c-c.shift(15)).abs()/c.diff().abs().rolling(15).sum()
-    comp=atr/atr.shift(15); accel=v.rolling(3).mean()/v.shift(3).rolling(15).mean()
-    a=x[['Open','High','Low','Close','Volume']].to_numpy(); rows=[]
-    for i in range(60,len(x)):
-        at=atr.iloc[i]
-        if not np.isfinite(at) or at<=0: continue
-        for d,lev in [(1,hi.iloc[i]),(-1,lo.iloc[i])]:
-            if not (d*(c.iloc[i]-lev)>=.15*at and d*(c.iloc[i-1]-lev)<.15*at): continue
-            prior=age.iloc[i-1] if align.iloc[i-1]==d else 0
-            dist=d*(c.iloc[i]-x.VWAP.iloc[i])/at
-            wick=(h.iloc[i]-max(o.iloc[i],c.iloc[i]) if d==1 else min(o.iloc[i],c.iloc[i])-l.iloc[i])/max(h.iloc[i]-l.iloc[i],1e-9)
-            exhausted=prior>=15 and dist>=4 and (wick>=.35 or d*(hist.iloc[i]-hist.iloc[i-3])<0)
-            if not exhausted: continue
-            side=-d; boundary=min(l.iloc[i-5:i]) if d==1 else max(h.iloc[i-5:i]); j=None
-            for k in range(i+1,min(i+16,len(x))):
-                if side*(c.iloc[k]-boundary)>.15*at: j=k;break
-            row={
-                'Detected ET':x.index[i]+pd.Timedelta(minutes=1),
-                'Regime':regime,
-                'Original trend':'UP' if d==1 else 'DOWN',
-                'Reversal watch':'DOWN' if d==1 else 'UP',
-                'Level':boundary,'ATR':at,
-                'Risk %':risk_pct,'R:R Target':f'1:{rr_target:.1f}',
-                'Status':'Confirmed structure' if j is not None else ('Expired' if len(x)>i+15 else 'Watching'),
-                'Confirmed ET':x.index[j]+pd.Timedelta(minutes=1) if j is not None else pd.NaT,
-                'Delay min':j-i if j is not None else np.nan,
-                'Net bps':np.nan,'Outcome':'Not entered','Journal Prompt':'Wait / No entry'
+    c, h, l, o, v = [x[k] for k in ['Close', 'High', 'Low', 'Open', 'Volume']]
+    atr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1).rolling(14).mean().shift()
+    mac = x.EMA9 - x.EMA20; hist = mac - mac.ewm(span=9, adjust=False).mean()
+    align = pd.Series(np.where((x.EMA9 > x.EMA20) & (c > x.VWAP), 1, np.where((x.EMA9 < x.EMA20) & (c < x.VWAP), -1, 0)), index=x.index)
+    age = align.groupby(align.ne(align.shift()).cumsum()).cumcount() + 1
+    hi = h.shift().rolling(20).max(); lo = l.shift().rolling(20).min()
+    eff = (c - c.shift(15)).abs() / c.diff().abs().rolling(15).sum()
+    comp = atr / atr.shift(15); accel = v.rolling(3).mean() / v.shift(3).rolling(15).mean()
+    a = x[['Open', 'High', 'Low', 'Close', 'Volume']].to_numpy(); rows = []
+    for i in range(60, len(x)):
+        at = atr.iloc[i]
+        if not np.isfinite(at) or at <= 0:
+            continue
+        for d, lev in [(1, hi.iloc[i]), (-1, lo.iloc[i])]:
+            if not (d * (c.iloc[i] - lev) >= .15 * at and d * (c.iloc[i - 1] - lev) < .15 * at):
+                continue
+            prior = age.iloc[i - 1] if align.iloc[i - 1] == d else 0
+            dist = d * (c.iloc[i] - x.VWAP.iloc[i]) / at
+            wick = (h.iloc[i] - max(o.iloc[i], c.iloc[i]) if d == 1 else min(o.iloc[i], c.iloc[i]) - l.iloc[i]) / max(h.iloc[i] - l.iloc[i], 1e-9)
+            exhausted = prior >= 15 and dist >= 4 and (wick >= .35 or d * (hist.iloc[i] - hist.iloc[i - 3]) < 0)
+            if not exhausted:
+                continue
+            side = -d; boundary = min(l.iloc[i - 5:i]) if d == 1 else max(h.iloc[i - 5:i]); j = None
+            for k in range(i + 1, min(i + 16, len(x))):
+                if side * (c.iloc[k] - boundary) > .15 * at:
+                    j = k; break
+            row = {
+                'Detected ET': x.index[i] + pd.Timedelta(minutes=1),
+                'Regime': regime,
+                'Original trend': 'UP' if d == 1 else 'DOWN',
+                'Reversal watch': 'DOWN' if d == 1 else 'UP',
+                'Level': boundary, 'ATR': at,
+                'Risk %': risk_pct, 'R:R Target': f'1:{rr_target:.1f}',
+                'Status': 'Confirmed structure' if j is not None else ('Expired' if len(x) > i + 15 else 'Watching'),
+                'Confirmed ET': x.index[j] + pd.Timedelta(minutes=1) if j is not None else pd.NaT,
+                'Delay min': j - i if j is not None else np.nan,
+                'Net bps': np.nan, 'Outcome': 'Not entered', 'Journal Prompt': 'Wait / No entry'
             }
-            if j is not None and j+1<len(x):
-                en=j+1; entry=a[en,0]; stop=entry-side*at; target=entry+side*rr_target*at
-                row.update({'Entry ET':x.index[en],'Entry':entry,'Stop':stop,'Target':target,'Outcome':'Pending'})
-                for k in range(en,min(en+30,len(x))):
-                    op,hh,ll,cl,_=a[k]; adverse=ll if side==1 else hh; favorable=hh if side==1 else ll
-                    if side*(op-stop)<=0: px=op; reason='Stop'
-                    elif side*(op-target)>=0: px=target; reason='Target'
-                    elif side*(adverse-stop)<=0: px=stop; reason='Stop'
-                    elif side*(favorable-target)>=0: px=target; reason='Target'
-                    elif k==en+29: px=cl; reason='Timeout'
+            if j is not None and j + 1 < len(x):
+                en = j + 1; entry = a[en, 0]; stop = entry - side * at; target = entry + side * rr_target * at
+                row.update({'Entry ET': x.index[en], 'Entry': entry, 'Stop': stop, 'Target': target, 'Outcome': 'Pending'})
+                for k in range(en, min(en + 30, len(x))):
+                    op, hh, ll, cl, _ = a[k]; adverse = ll if side == 1 else hh; favorable = hh if side == 1 else ll
+                    if side * (op - stop) <= 0: px = op; reason = 'Stop'
+                    elif side * (op - target) >= 0: px = target; reason = 'Target'
+                    elif side * (adverse - stop) <= 0: px = stop; reason = 'Stop'
+                    elif side * (favorable - target) >= 0: px = target; reason = 'Target'
+                    elif k == en + 29: px = cl; reason = 'Timeout'
                     else: continue
-                    net_bps = side*(px-entry)/entry*10000-cost
+                    net_bps = side * (px - entry) / entry * 10000 - cost
                     prompt = 'Replicate setup' if net_bps > 0 else 'Review loss / prevent repeat'
-                    row.update({'Outcome':reason,'Net bps':net_bps,'Exit ET':x.index[k]+pd.Timedelta(minutes=1),'Journal Prompt':prompt});break
+                    row.update({'Outcome': reason, 'Net bps': net_bps, 'Exit ET': x.index[k] + pd.Timedelta(minutes=1), 'Journal Prompt': prompt})
+                    break
             rows.append(row)
-    return pd.DataFrame(rows), {'compression':comp.iloc[-1], 'acceleration':accel.iloc[-1], 'efficiency':eff.iloc[-1]}
+    return pd.DataFrame(rows), {'compression': comp.iloc[-1], 'acceleration': accel.iloc[-1], 'efficiency': eff.iloc[-1]}
 
 
 def gap_segments(day, prev=None):
@@ -355,188 +470,207 @@ def gap_segments(day, prev=None):
     parts = [price_action_features(g, prev, bar_minutes=1) for _, g in day.groupby(groups)]
     x = pd.concat(parts)
     x['VWAP'] = session_vwap(day)
-    opening = pd.date_range(day.index[0].normalize()+pd.Timedelta(hours=9, minutes=30), periods=15, freq='min')
+    opening = pd.date_range(day.index[0].normalize() + pd.Timedelta(hours=9, minutes=30), periods=15, freq='min')
     x['ORHigh'] = np.nan; x['ORLow'] = np.nan
     if opening.isin(day.index).all():
-        x.loc[x.index >= opening[-1], 'ORHigh'] = day.loc[opening,'High'].max()
-        x.loc[x.index >= opening[-1], 'ORLow'] = day.loc[opening,'Low'].min()
+        x.loc[x.index >= opening[-1], 'ORHigh'] = day.loc[opening, 'High'].max()
+        x.loc[x.index >= opening[-1], 'ORLow'] = day.loc[opening, 'Low'].min()
     if prev is not None and not prev.empty:
-        x.attrs['prior_levels'] = {'PDH':float(prev.High.max()),'PDL':float(prev.Low.min()),'PDC':float(prev.Close.iloc[-1])}
-    return x, [x.loc[g.index].copy() for _,g in day.groupby(groups)]
+        x.attrs['prior_levels'] = {'PDH': float(prev.High.max()), 'PDL': float(prev.Low.min()), 'PDC': float(prev.Close.iloc[-1])}
+    return x, [x.loc[g.index].copy() for _, g in day.groupby(groups)]
 
 
 def complete_five(bars):
-    agg = bars.resample('5min').agg({'Open':'first','High':'max','Low':'min','Close':'last','Volume':'sum'})
+    agg = bars.resample('5min').agg({'Open': 'first', 'High': 'max', 'Low': 'min', 'Close': 'last', 'Volume': 'sum'})
     counts = bars.Close.resample('5min').count()
     return agg.loc[counts.eq(5)].dropna()
 
 
 def gap_research(parts, rr_target=3.0, risk_pct=1.0, regime="UNKNOWN"):
-    frames=[]; metrics={}
+    frames = []; metrics = {}
     for i, part in enumerate(parts):
         events, metrics = research_events(part, rr_target=rr_target, risk_pct=risk_pct, regime=regime)
         if not events.empty:
-            if i < len(parts)-1:
-                events.loc[events.Status.eq('Watching'),'Status']='Interrupted by gap'
-                events.loc[events.Outcome.eq('Pending'),'Outcome']='Unknown (data gap)'
-                events.loc[events.Status.eq('Confirmed structure') & events.Outcome.eq('Not entered'),'Outcome']='Unknown (data gap)'
+            if i < len(parts) - 1:
+                events.loc[events.Status.eq('Watching'), 'Status'] = 'Interrupted by gap'
+                events.loc[events.Outcome.eq('Pending'), 'Outcome'] = 'Unknown (data gap)'
+                events.loc[events.Status.eq('Confirmed structure') & events.Outcome.eq('Not entered'), 'Outcome'] = 'Unknown (data gap)'
             frames.append(events)
-    return (pd.concat(frames,ignore_index=True) if frames else pd.DataFrame()), metrics
+    return (pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()), metrics
 
 
 def pattern_overlays(parts, minutes):
-    rows=[]
+    rows = []
     for part in parts:
-        bars=part[['Open','High','Low','Close','Volume']]
-        if minutes==5: bars=complete_five(bars)
-        tr=pd.concat([bars.High-bars.Low,(bars.High-bars.Close.shift()).abs(),(bars.Low-bars.Close.shift()).abs()],axis=1).max(axis=1).rolling(14).mean()
-        last={}
-        for i in range(13,len(bars)):
-            w=bars.iloc[i-11:i+1]; a=w.to_numpy(); h,l=a[:,1],a[:,2]
-            ph=np.where((h[1:-1]>h[:-2])&(h[1:-1]>=h[2:]))[0]+1
-            pl=np.where((l[1:-1]<l[:-2])&(l[1:-1]<=l[2:]))[0]+1
-            for name,d in geometry(a,tr.iloc[i]):
-                if i-last.get(name,-100)<12: continue
-                last[name]=i; lines=[]
-                if name in ('bull_flag','bear_flag'):
-                    for v in (h,l):
-                        xx=np.arange(5,12); m,b=fit(xx,v[5:]); lines.append((5,11,m*5+b,m*11+b))
-                elif name in ('double_top','double_bottom','head_shoulders','inverse_head_shoulders'):
-                    piv=ph if d==-1 else pl; v=h if d==-1 else l; opp=l if d==-1 else h
-                    pp=piv[-(3 if 'shoulders' in name else 2):]
-                    for j,k in zip(pp[:-1],pp[1:]): lines.append((j,k,v[j],v[k]))
-                    valleys=[j+int(np.argmin(opp[j:k+1]) if d==-1 else np.argmax(opp[j:k+1])) for j,k in zip(pp[:-1],pp[1:])]
-                    if len(valleys)==1:
-                        j=valleys[0]; lines.append((int(pp[0]),11,opp[j],opp[j]))
+        bars = part[['Open', 'High', 'Low', 'Close', 'Volume']]
+        if minutes == 5:
+            bars = complete_five(bars)
+        tr = pd.concat([bars.High - bars.Low, (bars.High - bars.Close.shift()).abs(), (bars.Low - bars.Close.shift()).abs()], axis=1).max(axis=1).rolling(14).mean()
+        last = {}
+        for i in range(13, len(bars)):
+            w = bars.iloc[i - 11:i + 1]; a = w.to_numpy(); h, l = a[:, 1], a[:, 2]
+            ph = np.where((h[1:-1] > h[:-2]) & (h[1:-1] >= h[2:]))[0] + 1
+            pl = np.where((l[1:-1] < l[:-2]) & (l[1:-1] <= l[2:]))[0] + 1
+            for name, d in geometry(a, tr.iloc[i]):
+                if i - last.get(name, -100) < 12:
+                    continue
+                last[name] = i; lines = []
+                if name in ('bull_flag', 'bear_flag'):
+                    for v in (h, l):
+                        xx = np.arange(5, 12); m, b = fit(xx, v[5:]); lines.append((5, 11, m * 5 + b, m * 11 + b))
+                elif name in ('double_top', 'double_bottom', 'head_shoulders', 'inverse_head_shoulders'):
+                    piv = ph if d == -1 else pl; v = h if d == -1 else l; opp = l if d == -1 else h
+                    pp = piv[-(3 if 'shoulders' in name else 2):]
+                    for j, k in zip(pp[:-1], pp[1:]):
+                        lines.append((j, k, v[j], v[k]))
+                    valleys = [j + int(np.argmin(opp[j:k + 1]) if d == -1 else np.argmax(opp[j:k + 1])) for j, k in zip(pp[:-1], pp[1:])]
+                    if len(valleys) == 1:
+                        j = valleys[0]; lines.append((int(pp[0]), 11, opp[j], opp[j]))
                     else:
-                        j,k=valleys; m=(opp[k]-opp[j])/(k-j); lines.append((j,11,opp[j],opp[j]+m*(11-j)))
+                        j, k = valleys; m = (opp[k] - opp[j]) / (k - j); lines.append((j, 11, opp[j], opp[j] + m * (11 - j)))
                 else:
-                    for piv,v in ((ph,h),(pl,l)):
-                        m,b=fit(piv,v[piv]); lines.append((0,11,b,m*11+b))
-                rows.append(dict(name=name,side=d,minutes=minutes,detected=w.index[-1]+pd.Timedelta(minutes=minutes),anchor=w.index[-1],price=float(w.Close.iloc[-1]),lines=[(w.index[j],w.index[k],float(y),float(z)) for j,k,y,z in lines]))
+                    for piv, v in ((ph, h), (pl, l)):
+                        m, b = fit(piv, v[piv]); lines.append((0, 11, b, m * 11 + b))
+                rows.append(dict(name=name, side=d, minutes=minutes, detected=w.index[-1] + pd.Timedelta(minutes=minutes), anchor=w.index[-1], price=float(w.Close.iloc[-1]), lines=[(w.index[j], w.index[k], float(y), float(z)) for j, k, y, z in lines]))
     return rows
 
 
 def draw_patterns(fig, rows, limit):
     for r in rows[-limit:]:
-        color='#059669' if r['side']==1 else '#dc2626'
-        label=r['name'].replace('_',' ').title()+f" ({r['minutes']}m) | {r.get('status','Forming')}"
-        for j,k,y,z in r['lines']:
-            fig.add_trace(go.Scatter(x=[j,k],y=[y,z],mode='lines',line=dict(color=color,width=2,dash='dash'),hovertemplate=label+' | geometry only<extra></extra>',showlegend=False),row=1,col=1)
-        fig.add_annotation(x=r['anchor'],y=r['price'],text=label,showarrow=True,arrowhead=0,ax=35,ay=-35 if r['side']==1 else 35,font=dict(size=10,color=color),bgcolor='rgba(255,255,255,.9)',bordercolor=color,row=1,col=1)
+        color = '#059669' if r['side'] == 1 else '#dc2626'
+        label = r['name'].replace('_', ' ').title() + f" ({r['minutes']}m) | {r.get('status', 'Forming')}"
+        for j, k, y, z in r['lines']:
+            fig.add_trace(go.Scatter(x=[j, k], y=[y, z], mode='lines', line=dict(color=color, width=2, dash='dash'), hovertemplate=label + ' | geometry only<extra></extra>', showlegend=False), row=1, col=1)
+        fig.add_annotation(x=r['anchor'], y=r['price'], text=label, showarrow=True, arrowhead=0, ax=35, ay=-35 if r['side'] == 1 else 35, font=dict(size=10, color=color), bgcolor='rgba(255,255,255,.9)', bordercolor=color, row=1, col=1)
 
 
 def book_observations(parts):
-    rows=[]
+    rows = []
     for x in parts:
-        h,l,c,o,v=[x[k].to_numpy() for k in ['High','Low','Close','Open','Volume']]
-        atr=pd.Series(np.maximum(h-l,np.maximum(abs(h-np.r_[c[0],c[:-1]]),abs(l-np.r_[c[0],c[:-1]])))).rolling(14).mean().to_numpy()
-        mom=pd.Series(c).diff(5).to_numpy(); last={}; highs=[]; lows=[]; pending=[]; cycle=None; attempts={1:0,-1:0}; pull={1:False,-1:False}
-        for i in range(1,len(x)):
-            j=i-1
-            if j>0:
-                if h[j]>h[j-1] and h[j]>=h[i]: highs.append(j)
-                if l[j]<l[j-1] and l[j]<=l[i]: lows.append(j)
-            if i<20 or not np.isfinite(atr[i]) or atr[i]<=0: continue
-            a=atr[i]; hi=max(h[i-20:i]); lo=min(l[i-20:i]); delta=c[i]-c[i-15]; eff=abs(delta)/max(np.abs(np.diff(c[i-15:i+1])).sum(),1e-9); side=1 if delta>0 else -1
-            def emit(layer,name,d,level=None):
-                if i-last.get(name,-100)<8: return
-                last[name]=i; rows.append(dict(layer=layer,name=name,side=d,anchor=x.index[i],detected=x.index[i]+pd.Timedelta(minutes=1),price=c[i],level=level))
-            up=c[i]>hi+.15*a; dn=c[i]<lo-.15*a
-            state=('Breakout' if up or dn else 'Tight channel' if eff>=.6 else 'Broad channel' if eff>=.35 else 'Trading range')
-            if state!=cycle:
-                emit('Market cycles',state,0 if state=='Trading range' else (1 if up else -1 if dn else side)); cycle=state
+        h, l, c, o, v = [x[k].to_numpy() for k in ['High', 'Low', 'Close', 'Open', 'Volume']]
+        atr = pd.Series(np.maximum(h - l, np.maximum(abs(h - np.r_[c[0], c[:-1]]), abs(l - np.r_[c[0], c[:-1]])))).rolling(14).mean().to_numpy()
+        mom = pd.Series(c).diff(5).to_numpy(); last = {}; highs = []; lows = []; pending = []; cycle = None; attempts = {1: 0, -1: 0}; pull = {1: False, -1: False}
+        for i in range(1, len(x)):
+            j = i - 1
+            if j > 0:
+                if h[j] > h[j - 1] and h[j] >= h[i]: highs.append(j)
+                if l[j] < l[j - 1] and l[j] <= l[i]: lows.append(j)
+            if i < 20 or not np.isfinite(atr[i]) or atr[i] <= 0:
+                continue
+            a = atr[i]; hi = max(h[i - 20:i]); lo = min(l[i - 20:i]); delta = c[i] - c[i - 15]; eff = abs(delta) / max(np.abs(np.diff(c[i - 15:i + 1])).sum(), 1e-9); side = 1 if delta > 0 else -1
+
+            def emit(layer, name, d, level=None):
+                if i - last.get(name, -100) < 8:
+                    return
+                last[name] = i; rows.append(dict(layer=layer, name=name, side=d, anchor=x.index[i], detected=x.index[i] + pd.Timedelta(minutes=1), price=c[i], level=level))
+
+            up = c[i] > hi + .15 * a; dn = c[i] < lo - .15 * a
+            state = ('Breakout' if up or dn else 'Tight channel' if eff >= .6 else 'Broad channel' if eff >= .35 else 'Trading range')
+            if state != cycle:
+                emit('Market cycles', state, 0 if state == 'Trading range' else (1 if up else -1 if dn else side)); cycle = state
             if up or dn:
-                d=1 if up else -1; level=hi if up else lo; pending.append((i,d,level,a)); emit('Measured moves','Measured move projection',d,level+d*(hi-lo))
-            keep=[]
-            for k,d,b,aa in pending:
-                if i==k: keep.append((k,d,b,aa)); continue
-                if i-k>10: continue
-                if d*(c[i]-b)<-.15*aa: emit('Failed breaks / retests','Failed breakout',-d,b)
-                elif (l[i]<=b+.2*aa if d==1 else h[i]>=b-.2*aa) and d*(c[i]-b)>.15*aa: emit('Failed breaks / retests','Level flip / retest',d,b)
-                else: keep.append((k,d,b,aa))
-            pending=keep
-            for d in (1,-1):
-                aligned=d*(x.EMA9.iloc[i]-x.EMA20.iloc[i])>0 and d*(c[i]-x.VWAP.iloc[i])>0
-                if not aligned: attempts[d]=0; pull[d]=False; continue
-                if d*(c[i]-c[i-1])<0: pull[d]=True
-                if pull[d] and (c[i]>h[i-1] if d==1 else c[i]<l[i-1]):
-                    attempts[d]+=1; pull[d]=False
-                    if attempts[d]<=2: emit('Second entries',('High ' if d==1 else 'Low ')+str(attempts[d])+' proxy',d)
-                if (h[i]>max(h[i-10:i]) if d==1 else l[i]<min(l[i-10:i])): attempts[d]=0
-            for piv,d,vals in [(highs,-1,h),(lows,1,l)]:
-                if len(piv)>=2 and piv[-1]==j:
-                    q,r=piv[-2:];
-                    if d*(vals[r]-vals[q])<-.15*a and d*(mom[r]-mom[q])>0: emit('Momentum divergence','Bearish divergence' if d==-1 else 'Bullish divergence',d)
-                if len(piv)>=3 and piv[-1]==j:
-                    q,r,t=piv[-3:];
-                    if d*(vals[r]-vals[q])<0 and d*(vals[t]-vals[r])<0: emit('Trend exhaustion','Three-push candidate',d)
-            nearlo=l[i]<=lo+.5*a; nearhi=h[i]>=hi-.5*a; body=abs(c[i]-o[i]); rng=h[i]-l[i]
-            if rng>0:
-                if nearlo and min(c[i],o[i])-l[i]>=2*max(body,.05*a): emit('Candlesticks','Hammer candidate',1)
-                if nearhi and h[i]-max(c[i],o[i])>=2*max(body,.05*a): emit('Candlesticks','Shooting star candidate',-1)
-                if nearlo and x.BullEngulf.iloc[i]: emit('Candlesticks','Bullish engulfing',1)
-                if nearhi and x.BearEngulf.iloc[i]: emit('Candlesticks','Bearish engulfing',-1)
-                if (nearlo or nearhi) and body/rng<=.15: emit('Candlesticks','Doji at level',0)
-                if i>=2 and abs(c[i-1]-o[i-1])<.3*a:
-                    if nearlo and c[i-2]<o[i-2] and c[i]>o[i] and c[i]>(c[i-2]+o[i-2])/2: emit('Candlesticks','Morning star proxy',1)
-                    if nearhi and c[i-2]>o[i-2] and c[i]<o[i] and c[i]<(c[i-2]+o[i-2])/2: emit('Candlesticks','Evening star proxy',-1)
-            if v[i]>2*np.mean(v[i-20:i]) and abs(c[i]-x.VWAP.iloc[i])>3*a: emit('Volume / volatility','Volume climax',0)
-            if i>=29 and atr[i]<.8*atr[i-15]: emit('Volume / volatility','ATR compression',0)
-            if np.mean(v[i-2:i+1])>1.5*np.mean(v[i-17:i-2]) and abs(c[i]-c[i-3])<.5*a: emit('Volume / volatility','Volume-price divergence proxy',0)
-            if len(highs)>=3 and len(lows)>=3 and highs[-1]==j:
-                if all(np.diff(h[highs[-3:]])>0) and all(np.diff(l[lows[-3:]])>0): emit('Market cycles','Rising staircase proxy',1)
-                if all(np.diff(h[highs[-3:]])<0) and all(np.diff(l[lows[-3:]])<0): emit('Market cycles','Falling staircase proxy',-1)
+                d = 1 if up else -1; level = hi if up else lo; pending.append((i, d, level, a)); emit('Measured moves', 'Measured move projection', d, level + d * (hi - lo))
+            keep = []
+            for k, d, b, aa in pending:
+                if i == k:
+                    keep.append((k, d, b, aa)); continue
+                if i - k > 10:
+                    continue
+                if d * (c[i] - b) < -.15 * aa: emit('Failed breaks / retests', 'Failed breakout', -d, b)
+                elif (l[i] <= b + .2 * aa if d == 1 else h[i] >= b - .2 * aa) and d * (c[i] - b) > .15 * aa: emit('Failed breaks / retests', 'Level flip / retest', d, b)
+                else: keep.append((k, d, b, aa))
+            pending = keep
+            for d in (1, -1):
+                aligned = d * (x.EMA9.iloc[i] - x.EMA20.iloc[i]) > 0 and d * (c[i] - x.VWAP.iloc[i]) > 0
+                if not aligned:
+                    attempts[d] = 0; pull[d] = False; continue
+                if d * (c[i] - c[i - 1]) < 0:
+                    pull[d] = True
+                if pull[d] and (c[i] > h[i - 1] if d == 1 else c[i] < l[i - 1]):
+                    attempts[d] += 1; pull[d] = False
+                    if attempts[d] <= 2: emit('Second entries', ('High ' if d == 1 else 'Low ') + str(attempts[d]) + ' proxy', d)
+                if h[i] > max(h[i - 10:i]) if d == 1 else l[i] < min(l[i - 10:i]):
+                    attempts[d] = 0
+            for piv, d, vals in [(highs, -1, h), (lows, 1, l)]:
+                if len(piv) >= 2 and piv[-1] == j:
+                    q, r = piv[-2:]
+                    if d * (vals[r] - vals[q]) < -.15 * a and d * (mom[r] - mom[q]) > 0: emit('Momentum divergence', 'Bearish divergence' if d == -1 else 'Bullish divergence', d)
+                if len(piv) >= 3 and piv[-1] == j:
+                    q, r, t = piv[-3:]
+                    if d * (vals[r] - vals[q]) < 0 and d * (vals[t] - vals[r]) < 0: emit('Trend exhaustion', 'Three-push candidate', d)
+            nearlo = l[i] <= lo + .5 * a; nearhi = h[i] >= hi - .5 * a; body = abs(c[i] - o[i]); rng = h[i] - l[i]
+            if rng > 0:
+                if nearlo and min(c[i], o[i]) - l[i] >= 2 * max(body, .05 * a): emit('Candlesticks', 'Hammer candidate', 1)
+                if nearhi and h[i] - max(c[i], o[i]) >= 2 * max(body, .05 * a): emit('Candlesticks', 'Shooting star candidate', -1)
+                if nearlo and x.BullEngulf.iloc[i]: emit('Candlesticks', 'Bullish engulfing', 1)
+                if nearhi and x.BearEngulf.iloc[i]: emit('Candlesticks', 'Bearish engulfing', -1)
+                if (nearlo or nearhi) and body / rng <= .15: emit('Candlesticks', 'Doji at level', 0)
+                if i >= 2 and abs(c[i - 1] - o[i - 1]) < .3 * a:
+                    if nearlo and c[i - 2] < o[i - 2] and c[i] > o[i] and c[i] > (c[i - 2] + o[i - 2]) / 2: emit('Candlesticks', 'Morning star proxy', 1)
+                    if nearhi and c[i - 2] > o[i - 2] and c[i] < o[i] and c[i] < (c[i - 2] + o[i - 2]) / 2: emit('Candlesticks', 'Evening star proxy', -1)
+            if v[i] > 2 * np.mean(v[i - 20:i]) and abs(c[i] - x.VWAP.iloc[i]) > 3 * a: emit('Volume / volatility', 'Volume climax', 0)
+            if i >= 29 and atr[i] < .8 * atr[i - 15]: emit('Volume / volatility', 'ATR compression', 0)
+            if np.mean(v[i - 2:i + 1]) > 1.5 * np.mean(v[i - 17:i - 2]) and abs(c[i] - c[i - 3]) < .5 * a: emit('Volume / volatility', 'Volume-price divergence proxy', 0)
+            if len(highs) >= 3 and len(lows) >= 3 and highs[-1] == j:
+                if all(np.diff(h[highs[-3:]]) > 0) and all(np.diff(l[lows[-3:]]) > 0): emit('Market cycles', 'Rising staircase proxy', 1)
+                if all(np.diff(h[highs[-3:]]) < 0) and all(np.diff(l[lows[-3:]]) < 0): emit('Market cycles', 'Falling staircase proxy', -1)
     return rows
 
 
-def lifecycle(rows,parts):
+def lifecycle(rows, parts):
     for r in rows:
-        r['status']='Forming'; r['confirmed']=None; r['sustained']=None
-        part=next((p for p in parts if r['anchor'] in p.index),None)
-        if part is None or not r['lines']: continue
-        d=r['side']; lines=r['lines']; line=lines[-1] if ('double' in r['name'] or 'shoulders' in r['name']) else lines[0 if d==1 else 1]
-        t0,t1,y0,y1=line; slope=(y1-y0)/max((t1-t0).total_seconds(),60); boundary=y1+slope*(r['detected']-pd.Timedelta(minutes=r['minutes'])-t1).total_seconds(); r['boundary']=boundary
-        past=part.loc[part.index<r['detected']]; a=float((past.High-past.Low).tail(14).mean()); future=part.loc[part.index>=r['detected']].iloc[:45]; count=0
-        if not np.isfinite(a) or a<=0: continue
-        for t,b in future.iterrows():
-            move=d*(b.Close-boundary)
+        r['status'] = 'Forming'; r['confirmed'] = None; r['sustained'] = None
+        part = next((p for p in parts if r['anchor'] in p.index), None)
+        if part is None or not r['lines']:
+            continue
+        d = r['side']; lines = r['lines']; line = lines[-1] if ('double' in r['name'] or 'shoulders' in r['name']) else lines[0 if d == 1 else 1]
+        t0, t1, y0, y1 = line; slope = (y1 - y0) / max((t1 - t0).total_seconds(), 60); boundary = y1 + slope * (r['detected'] - pd.Timedelta(minutes=r['minutes']) - t1).total_seconds(); r['boundary'] = boundary
+        past = part.loc[part.index < r['detected']]; a = float((past.High - past.Low).tail(14).mean()); future = part.loc[part.index >= r['detected']].iloc[:45]; count = 0
+        if not np.isfinite(a) or a <= 0:
+            continue
+        for t, b in future.iterrows():
+            move = d * (b.Close - boundary)
             if r['confirmed'] is None:
-                if move>.15*a: r['confirmed']=t+pd.Timedelta(minutes=1); r['status']='Confirmed'
-            elif move<-.15*a: r['status']='Failed'; break
+                if move > .15 * a: r['confirmed'] = t + pd.Timedelta(minutes=1); r['status'] = 'Confirmed'
+            elif move < -.15 * a: r['status'] = 'Failed'; break
             else:
-                count=count+1 if move>.25*a else 0
-                if count>=3 and r['sustained'] is None: r['sustained']=t+pd.Timedelta(minutes=1); r['status']='Sustained'
-        if len(future)==45 and r['status']=='Forming': r['status']='Expired'
-        elif len(future)<45 and part is not parts[-1] and r['status'] in ('Forming','Confirmed','Sustained'): r['status']='Interrupted by gap'
+                count = count + 1 if move > .25 * a else 0
+                if count >= 3 and r['sustained'] is None: r['sustained'] = t + pd.Timedelta(minutes=1); r['status'] = 'Sustained'
+        if len(future) == 45 and r['status'] == 'Forming': r['status'] = 'Expired'
+        elif len(future) < 45 and part is not parts[-1] and r['status'] in ('Forming', 'Confirmed', 'Sustained'): r['status'] = 'Interrupted by gap'
     return rows
 
 
-def draw_book(fig,rows,limit):
+def draw_book(fig, rows, limit):
     for r in rows[-limit:]:
-        color='#16836c' if r['side']==1 else '#dc2626' if r['side']==-1 else '#64748b'
-        fig.add_trace(go.Scatter(x=[r['anchor']],y=[r['price']],mode='markers',marker=dict(size=8,color=color,symbol='circle-open'),text=[r['name']],hovertemplate='%{text}<extra></extra>',showlegend=False),row=1,col=1)
-        fig.add_annotation(x=r['anchor'],y=r['price'],text=r['name'],showarrow=True,arrowhead=0,ax=0,ay=-25 if r['side']>=0 else 25,font=dict(size=10,color=color),row=1,col=1)
-        if r['level'] is not None: fig.add_trace(go.Scatter(x=[r['anchor'],r['anchor']+pd.Timedelta(minutes=5)],y=[r['level']]*2,mode='lines',line=dict(color=color,dash='dot'),showlegend=False),row=1,col=1)
+        color = '#16836c' if r['side'] == 1 else '#dc2626' if r['side'] == -1 else '#64748b'
+        fig.add_trace(go.Scatter(x=[r['anchor']], y=[r['price']], mode='markers', marker=dict(size=8, color=color, symbol='circle-open'), text=[r['name']], hovertemplate='%{text}<extra></extra>', showlegend=False), row=1, col=1)
+        fig.add_annotation(x=r['anchor'], y=r['price'], text=r['name'], showarrow=True, arrowhead=0, ax=0, ay=-25 if r['side'] >= 0 else 25, font=dict(size=10, color=color), row=1, col=1)
+        if r['level'] is not None:
+            fig.add_trace(go.Scatter(x=[r['anchor'], r['anchor'] + pd.Timedelta(minutes=5)], y=[r['level']] * 2, mode='lines', line=dict(color=color, dash='dot'), showlegend=False), row=1, col=1)
 
 
 def render_symbol(symbol):
-    raw=fetch_bars_1m(symbol,_bucket(live,int(refresh_secs)))
-    if raw.empty: st.error('No bars returned. Check ticker and Alpaca access.');return
-    dates=sorted(set(raw.index.date)); day=completed_1m(raw[raw.index.date==dates[-1]])
-    if day.empty: st.info('Waiting for completed candles.');return
-    prev=raw[raw.index.date==dates[-2]] if len(dates)>1 else None
-    x, parts=gap_segments(day,prev); latest=parts[-1]; last=x.iloc[-1]; end=x.index[-1]+pd.Timedelta(minutes=1)
-    opening=day.index[0].normalize()+pd.Timedelta(hours=9,minutes=30)
-    missing=pd.date_range(opening,day.index[-1],freq="min").difference(day.index)
-    incomplete=bool(len(missing))
-    stale=in_market_hours() and (pd.Timestamp.now(tz=ET)-end).total_seconds()>120
+    raw = fetch_bars_1m(symbol, _bucket(live, int(refresh_secs)))
+    if raw.empty:
+        st.error('No bars returned. Check ticker and Alpaca access.'); return
+    dates = sorted(set(raw.index.date)); day = completed_1m(raw[raw.index.date == dates[-1]])
+    if day.empty:
+        st.info('Waiting for completed candles.'); return
+    prev = raw[raw.index.date == dates[-2]] if len(dates) > 1 else None
+    x, parts = gap_segments(day, prev); latest = parts[-1]; last = x.iloc[-1]; end = x.index[-1] + pd.Timedelta(minutes=1)
+    opening = day.index[0].normalize() + pd.Timedelta(hours=9, minutes=30)
+    missing = pd.date_range(opening, day.index[-1], freq="min").difference(day.index)
+    incomplete = bool(len(missing))
+    stale = in_market_hours() and (pd.Timestamp.now(tz=ET) - end).total_seconds() > 120
 
     mkt = v33_market_state(latest)
-    a,b,c=st.columns(3)
-    a.metric(symbol,f'${last.Close:.2f}')
-    b.metric('4-Regime Filter', mkt['state'] + ('*' if incomplete else ''), help=mkt['playbook'])
-    c.metric('Last completed ET',end.strftime('%b %d %H:%M'))
+    bias_15m = htf_bias(day)
+    a, b, c, d = st.columns(4)
+    a.metric(symbol, f'${last.Close:.2f}')
+    b.metric('4-Regime Filter (1m)', mkt['state'] + ('*' if incomplete else ''), help=mkt['playbook'])
+    c.metric('HTF Bias (15m)', bias_15m)
+    d.metric('Last completed ET', end.strftime('%b %d %H:%M'))
     st.caption(f"Regime Playbook: {mkt['playbook']} | {mkt['detail']}")
 
     # Mechanical 1% Risk & Position Sizing Panel
@@ -544,54 +678,71 @@ def render_symbol(symbol):
     dollar_risk = account_size * (risk_pct / 100.0)
     shares = int(dollar_risk // atr_val) if atr_val > 0 else 0
     r1, r2, r3 = st.columns(3)
-    r1.metric('1% Risk Budget', f'${dollar_risk:,.2f}')
+    r1.metric(f'{risk_pct:.2f}% Risk Budget', f'${dollar_risk:,.2f}')
     r2.metric('Suggested Size (1-ATR Stop)', f'{shares} shares')
     r3.metric(f'Target ({rr_target:.1f}R)', f'+${rr_target * atr_val:.2f}/sh' if atr_val > 0 else 'N/A')
 
-    if stale: st.warning('Delayed data: research observations may be stale.')
-    fig=clean_price_chart(symbol,x)
-    events, metrics=gap_research(parts, rr_target=rr_target, risk_pct=risk_pct, regime=mkt['state'])
+    if stale:
+        st.warning('Delayed data: research observations may be stale.')
+    fig = clean_price_chart(symbol, x)
+    events, metrics = gap_research(parts, rr_target=rr_target, risk_pct=risk_pct, regime=mkt['state'])
     if incomplete:
         st.caption(f'Data gaps: {len(missing)} minute(s). VWAP and trend context use available data only; details below.')
     if not events.empty:
-        confirmed=events[events.Status=='Confirmed structure']
+        confirmed = events[events.Status == 'Confirmed structure']
         if not confirmed.empty:
-            fig.add_trace(go.Scatter(x=confirmed['Confirmed ET']-pd.Timedelta(minutes=1),y=confirmed.Level,mode='markers',marker=dict(symbol='diamond',size=9,color='#a855f7'),name='Research confirmation'),row=1,col=1)
-    patterns=[]
+            fig.add_trace(go.Scatter(x=confirmed['Confirmed ET'] - pd.Timedelta(minutes=1), y=confirmed.Level, mode='markers', marker=dict(symbol='diamond', size=9, color='#a855f7'), name='Research confirmation'), row=1, col=1)
+
+    patterns = []
     if show_patterns:
-        patterns=sorted([r for n in pattern_frames for r in pattern_overlays(parts,int(n))],key=lambda r:r['detected'])
-        lifecycle(patterns,parts)
-        draw_patterns(fig,patterns,pattern_limit)
-    book_rows=book_observations(parts)
-    selected=[r for r in book_rows if r["layer"] in book_layers]
-    draw_book(fig,selected,book_limit)
-    st.plotly_chart(fig,use_container_width=True,key=f'chart_{symbol}',config={'scrollZoom':True,'displaylogo':False})
-    st.caption('EMA9: amber | EMA20: blue | VWAP: purple | Diamond: structural confirmation (research only)')
+        patterns = sorted([r for n in pattern_frames for r in pattern_overlays(parts, int(n))], key=lambda r: r['detected'])
+        lifecycle(patterns, parts)
+        draw_patterns(fig, patterns, pattern_limit)
+
+    if any([show_fvg, show_zones, show_bos, show_sweeps]):
+        smc = smc_market_mechanics(parts)
+        draw_smc(fig, smc, show_fvg, show_zones, show_bos, show_sweeps, limit=smc_limit)
+
+    book_rows = book_observations(parts)
+    selected = [r for r in book_rows if r["layer"] in book_layers]
+    draw_book(fig, selected, book_limit)
+
+    st.plotly_chart(fig, use_container_width=True, key=f'chart_{symbol}', config={'scrollZoom': True, 'displaylogo': False})
+    st.caption('EMA9: amber | EMA20: blue | VWAP: purple | Shaded boxes: FVG & Supply/Demand | Triangles/X: BOS, CHoCH & Liquidity Sweeps')
+
     st.subheader('Reversal research & Trade Journal')
-    if events.empty: st.write('No exhaustion candidate in this session.')
+    if events.empty:
+        st.write('No exhaustion candidate in this session.')
     else:
-        st.dataframe(events.tail(8).iloc[::-1][['Detected ET','Regime','Original trend','Reversal watch','Status','Outcome','Net bps','Journal Prompt']],hide_index=True,use_container_width=True)
-        st.download_button('Export Trade Journal CSV',events.to_csv(index=False),f'{symbol}_v37_journal.csv')
+        st.dataframe(events.tail(8).iloc[::-1][['Detected ET', 'Regime', 'Original trend', 'Reversal watch', 'Status', 'Outcome', 'Net bps', 'Journal Prompt']], hide_index=True, use_container_width=True)
+        st.download_button('Export Trade Journal CSV', events.to_csv(index=False), f'{symbol}_v37_journal.csv')
+
     with st.expander('Chart pattern history'):
         if patterns:
-            table=pd.DataFrame([{ 'Detected ET':r['detected'], 'Pattern':r['name'].replace('_',' ').title(), 'Timeframe':f"{r['minutes']}m", 'Status':r['status'], 'Confirmed ET':r['confirmed'], 'Sustained ET':r['sustained']} for r in patterns])
-            st.dataframe(table.iloc[::-1],hide_index=True,use_container_width=True)
-        else: st.caption('No qualifying patterns in selected timeframes, or overlays disabled.')
+            table = pd.DataFrame([{'Detected ET': r['detected'], 'Pattern': r['name'].replace('_', ' ').title(), 'Timeframe': f"{r['minutes']}m", 'Status': r['status'], 'Confirmed ET': r['confirmed'], 'Sustained ET': r['sustained']} for r in patterns])
+            st.dataframe(table.iloc[::-1], hide_index=True, use_container_width=True)
+        else:
+            st.caption('No qualifying patterns in selected timeframes, or overlays disabled.')
         st.caption('Historical geometry observations; dashed lines are fitted guides, not confirmed breakout levels or trade signals.')
+
     with st.expander('Book-inspired observations'):
         if selected:
-            table=pd.DataFrame(selected); st.dataframe(table.iloc[::-1],hide_index=True,use_container_width=True)
-            st.download_button('Export observations',table.to_csv(index=False),f'{symbol}_v37_observations.csv')
+            table = pd.DataFrame(selected); st.dataframe(table.iloc[::-1], hide_index=True, use_container_width=True)
+            st.download_button('Export observations', table.to_csv(index=False), f'{symbol}_v37_observations.csv')
+
     with st.expander('Data quality'):
-        st.write({'Missing minutes through last received bar':len(missing),'Contiguous segments':len(parts),'Latest uninterrupted candles':len(latest),'Delayed data':bool(stale),'VWAP incomplete':incomplete})
-        if incomplete: st.write([t.strftime('%H:%M ET') for t in missing])
+        st.write({'Missing minutes through last received bar': len(missing), 'Contiguous segments': len(parts), 'Latest uninterrupted candles': len(latest), 'Delayed data': bool(stale), 'VWAP incomplete': incomplete})
+        if incomplete:
+            st.write([t.strftime('%H:%M ET') for t in missing])
         st.caption('No synthetic candles. Rolling research restarts after gaps; 60 completed contiguous candles are required for exhaustion detection. VWAP uses observed session volume only.')
+
     with st.expander('Research measurements'):
-        st.write({k: round(float(v),3) for k,v in metrics.items()});st.caption(f'ATR ratio, recent volume acceleration and directional efficiency are descriptive only. Trade simulation uses 4 bps costs, 1 ATR stop, {rr_target:.1f}R target, 30-minute timeout; overlapping events are not independent.')
+        st.write({k: round(float(v), 3) for k, v in metrics.items()})
+        st.caption(f'ATR ratio, recent volume acceleration and directional efficiency are descriptive only. Trade simulation uses 4 bps costs, 1 ATR stop, {rr_target:.1f}R target, 30-minute timeout; overlapping events are not independent.')
 
 
-st.set_page_config(page_title="Stock Market Structure V37",layout="wide")
-st.title("Stock | Market Structure V37")
+st.set_page_config(page_title="Stock Market Structure V37 (SMC)", layout="wide")
+st.title("Stock | Market Structure V37 (SMC + Video Framework)")
 symbol_input = st.text_input("US-listed stock or ETF ticker", value=DEFAULT_SYMBOL, max_chars=16,
                              help="Enter one ticker, e.g. QQQ, AAPL, NVDA, MSFT, BRK.B").strip().upper()
 valid_symbol = bool(re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,14}", symbol_input))
@@ -604,18 +755,30 @@ with st.expander('Mechanical Risk & Position Sizing', expanded=False):
     risk_pct = rc2.number_input("Risk per Trade (%)", min_value=0.1, max_value=5.0, value=1.0, step=0.25)
     rr_target = rc3.selectbox("Target R:R Ratio", [2.0, 3.0, 4.0], index=1)
 
-show_patterns=st.toggle('Show chart patterns',value=True)
-pattern_frames=st.multiselect('Pattern timeframes (minutes)',[1,5],default=[1]) if show_patterns else []
-pattern_limit=st.selectbox('Maximum patterns on chart',[3,5,10],index=1) if show_patterns else 5
+with st.expander('SMC & Market Mechanics Overlays', expanded=False):
+    sc1, sc2, sc3, sc4, sc5 = st.columns(5)
+    show_fvg = sc1.checkbox('Fair Value Gaps (FVG)', value=True)
+    show_zones = sc2.checkbox('Supply & Demand Zones', value=True)
+    show_bos = sc3.checkbox('BOS & CHoCH', value=True)
+    show_sweeps = sc4.checkbox('Liquidity Sweeps', value=True)
+    smc_limit = sc5.selectbox('Max SMC zones', [4, 6, 10], index=1)
+
+show_patterns = st.toggle('Show chart patterns', value=True)
+pattern_frames = st.multiselect('Pattern timeframes (minutes)', [1, 5], default=[1]) if show_patterns else []
+pattern_limit = st.selectbox('Maximum patterns on chart', [3, 5, 10], index=1) if show_patterns else 5
+
 with st.expander('Price action layers'):
-    book_layers=st.multiselect('Chart layers',['Market cycles','Second entries','Failed breaks / retests','Candlesticks','Momentum divergence','Trend exhaustion','Volume / volatility','Measured moves'],default=['Market cycles','Failed breaks / retests','Trend exhaustion'])
-    book_limit=st.selectbox('Maximum price action labels',[3,5,10,20],index=1)
-live=st.toggle("Live updates",value=True)
-refresh_secs=st.selectbox("Refresh interval (seconds)",[30,60,120],index=1)
+    book_layers = st.multiselect('Chart layers', ['Market cycles', 'Second entries', 'Failed breaks / retests', 'Candlesticks', 'Momentum divergence', 'Trend exhaustion', 'Volume / volatility', 'Measured moves'], default=['Market cycles', 'Failed breaks / retests', 'Trend exhaustion'])
+    book_limit = st.selectbox('Maximum price action labels', [3, 5, 10, 20], index=1)
+
+live = st.toggle("Live updates", value=True)
+refresh_secs = st.selectbox("Refresh interval (seconds)", [30, 60, 120], index=1)
 if st.button("Refresh selected symbol now", disabled=not valid_symbol):
-    st.session_state['refresh_nonce']=st.session_state.get('refresh_nonce',0)+1
+    st.session_state['refresh_nonce'] = st.session_state.get('refresh_nonce', 0) + 1
     fetch_bars_1m.clear()
-market_is_open=in_market_hours()
+
+market_is_open = in_market_hours()
+
 @st.fragment(run_every=int(refresh_secs) if live and market_is_open else None)
 def _show():
     if market_is_open and not in_market_hours():
@@ -625,4 +788,5 @@ def _show():
             render_symbol(symbol_input)
         except Exception as exc:
             st.error(f"Dashboard error: {exc}")
+
 _show()
