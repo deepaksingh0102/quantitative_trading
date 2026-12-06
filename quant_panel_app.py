@@ -1,4 +1,4 @@
-"""Single-symbol Market Structure V37 (SMC + Video-Enhanced). One selected US-listed stock/ETF at a time.
+"""Single-symbol Market Structure V37 (SMC + Intraday RVOL/Time Filter). One selected US-listed stock/ETF at a time.
 Descriptive market observations only; no validated trade signals.
 """
 import os
@@ -294,21 +294,19 @@ def smc_market_mechanics(parts: list[pd.DataFrame]) -> dict:
         atr = pd.Series(np.maximum(h - l, np.maximum(abs(h - np.r_[c[0], c[:-1]]), abs(l - np.r_[c[0], c[:-1]])))).rolling(14).mean().to_numpy()
 
         last_sh, last_sl = None, None
-        trend = 0  # 1 = bullish, -1 = bearish
+        trend = 0
 
         for i in range(2, len(x)):
             a = atr[i] if np.isfinite(atr[i]) and atr[i] > 0 else (h[i] - l[i])
             if a <= 0:
                 continue
 
-            # 1. Swing High / Swing Low confirmation (1-bar lag)
             if i >= 3:
                 if h[i - 1] > h[i - 2] and h[i - 1] >= h[i]:
                     last_sh = (i - 1, h[i - 1])
                 if l[i - 1] < l[i - 2] and l[i - 1] <= l[i]:
                     last_sl = (i - 1, l[i - 1])
 
-            # 2. BOS & CHoCH
             if last_sh and c[i] > last_sh[1]:
                 label = 'BOS' if trend == 1 else 'CHoCH'
                 events.append({'type': label, 'side': 1, 'time': idx[i], 'price': c[i], 'level': last_sh[1]})
@@ -320,19 +318,16 @@ def smc_market_mechanics(parts: list[pd.DataFrame]) -> dict:
                 trend = -1
                 last_sl = None
 
-            # 3. Fair Value Gaps (3-candle imbalance)
             if l[i] > h[i - 2] and (l[i] - h[i - 2]) >= 0.25 * a:
                 fvgs.append({'side': 1, 't0': idx[i - 2], 't1': idx[-1], 'bottom': h[i - 2], 'top': l[i]})
             elif h[i] < l[i - 2] and (l[i - 2] - h[i]) >= 0.25 * a:
                 fvgs.append({'side': -1, 't0': idx[i - 2], 't1': idx[-1], 'bottom': h[i], 'top': l[i - 2]})
 
-            # 4. Supply & Demand Zones (Order Blocks: opposing candle before >= 1.5x ATR impulse)
             if (c[i] - o[i]) >= 1.5 * a and c[i - 1] < o[i - 1]:
                 zones.append({'type': 'Demand', 'side': 1, 't0': idx[i - 1], 't1': idx[-1], 'bottom': l[i - 1], 'top': h[i - 1]})
             elif (o[i] - c[i]) >= 1.5 * a and c[i - 1] > o[i - 1]:
                 zones.append({'type': 'Supply', 'side': -1, 't0': idx[i - 1], 't1': idx[-1], 'bottom': l[i - 1], 'top': h[i - 1]})
 
-            # 5. Liquidity Sweeps (wick beyond recent 10-bar extreme, close back inside)
             if i >= 12:
                 hi10 = np.max(h[i - 10:i])
                 lo10 = np.min(l[i - 10:i])
@@ -342,6 +337,60 @@ def smc_market_mechanics(parts: list[pd.DataFrame]) -> dict:
                     events.append({'type': 'Liq Sweep', 'side': 1, 'time': idx[i], 'price': l[i], 'level': lo10})
 
     return {'fvgs': fvgs, 'zones': zones, 'events': events}
+
+
+def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5, avoid_midday: bool = True, rr_target: float = 3.0) -> pd.DataFrame:
+    """Filter Liquidity Sweeps + FVG/Structure confirmation by Time-of-Day and RVOL."""
+    setups = []
+    for x in parts:
+        if len(x) < 25:
+            continue
+        h, l, c, rvol = [x[k].to_numpy() for k in ['High', 'Low', 'Close', 'RVOL20']]
+        idx = x.index
+        atr = pd.Series(np.maximum(h - l, np.maximum(abs(h - np.r_[c[0], c[:-1]]), abs(l - np.r_[c[0], c[:-1]])))).rolling(14).mean().to_numpy()
+
+        for i in range(12, len(x) - 3):
+            mins = idx[i].hour * 60 + idx[i].minute
+            if avoid_midday and (690 <= mins < 900):  # Skip 11:30 - 15:00 ET
+                continue
+            a = atr[i]
+            if not np.isfinite(a) or a <= 0:
+                continue
+
+            hi10 = np.max(h[i - 10:i])
+            lo10 = np.min(l[i - 10:i])
+            sweep_side = 0
+            if l[i] < lo10 and c[i] > lo10:
+                sweep_side = 1
+            elif h[i] > hi10 and c[i] < hi10:
+                sweep_side = -1
+
+            if sweep_side == 0:
+                continue
+
+            # Require RVOL >= min_rvol on sweep or within next 3 bars + directional confirmation
+            for k in range(i + 1, min(i + 4, len(x))):
+                rv = rvol[k] if np.isfinite(rvol[k]) else rvol[i]
+                if not np.isfinite(rv) or rv < min_rvol:
+                    continue
+                confirmed = (sweep_side == 1 and c[k] > h[i]) or (sweep_side == -1 and c[k] < l[i])
+                if confirmed:
+                    entry = float(c[k])
+                    stop = entry - sweep_side * a
+                    target = entry + sweep_side * rr_target * a
+                    setups.append({
+                        'Time ET': idx[k] + pd.Timedelta(minutes=1),
+                        'anchor': idx[k],
+                        'Direction': 'LONG' if sweep_side == 1 else 'SHORT',
+                        'Trigger': 'Sweep + Break + RVOL',
+                        'RVOL': round(float(rv), 2),
+                        'Entry': round(entry, 2),
+                        'Stop (1-ATR)': round(stop, 2),
+                        f'Target ({rr_target:.1f}R)': round(target, 2),
+                        'side': sweep_side
+                    })
+                    break
+    return pd.DataFrame(setups)
 
 
 def draw_smc(fig: go.Figure, smc: dict, show_fvg: bool, show_zones: bool, show_bos: bool, show_sweeps: bool, limit: int = 6):
@@ -703,12 +752,28 @@ def render_symbol(symbol):
         smc = smc_market_mechanics(parts)
         draw_smc(fig, smc, show_fvg, show_zones, show_bos, show_sweeps, limit=smc_limit)
 
+    setups_df = high_prob_setups(parts, min_rvol=min_rvol, avoid_midday=avoid_midday, rr_target=rr_target)
+    if not setups_df.empty:
+        fig.add_trace(go.Scatter(
+            x=setups_df['anchor'], y=setups_df['Entry'], mode='markers',
+            marker=dict(symbol='star', size=13, color='#eab308', line=dict(color='#000000', width=1)),
+            text=setups_df['Direction'] + ' | RVOL ' + setups_df['RVOL'].astype(str),
+            hovertemplate='%{text} @ %{y:.2f}<extra></extra>', showlegend=False
+        ), row=1, col=1)
+
     book_rows = book_observations(parts)
     selected = [r for r in book_rows if r["layer"] in book_layers]
     draw_book(fig, selected, book_limit)
 
     st.plotly_chart(fig, use_container_width=True, key=f'chart_{symbol}', config={'scrollZoom': True, 'displaylogo': False})
-    st.caption('EMA9: amber | EMA20: blue | VWAP: purple | Shaded boxes: FVG & Supply/Demand | Triangles/X: BOS, CHoCH & Liquidity Sweeps')
+    st.caption('EMA9: amber | EMA20: blue | VWAP: purple | ★ Gold Star: High-Prob Intraday Setup (Sweep + RVOL + Time Filter)')
+
+    st.subheader('High-Probability Intraday Setups (Time + RVOL Filtered)')
+    if setups_df.empty:
+        st.write(f'No setups met the RVOL >= {min_rvol:.1f} and Time-of-Day criteria yet.')
+    else:
+        display_cols = ['Time ET', 'Direction', 'Trigger', 'RVOL', 'Entry', 'Stop (1-ATR)', f'Target ({rr_target:.1f}R)']
+        st.dataframe(setups_df[display_cols].iloc[::-1], hide_index=True, use_container_width=True)
 
     st.subheader('Reversal research & Trade Journal')
     if events.empty:
@@ -741,13 +806,18 @@ def render_symbol(symbol):
         st.caption(f'ATR ratio, recent volume acceleration and directional efficiency are descriptive only. Trade simulation uses 4 bps costs, 1 ATR stop, {rr_target:.1f}R target, 30-minute timeout; overlapping events are not independent.')
 
 
-st.set_page_config(page_title="Stock Market Structure V37 (SMC)", layout="wide")
-st.title("Stock | Market Structure V37 (SMC + Video Framework)")
+st.set_page_config(page_title="Stock Market Structure V37 (SMC + RVOL)", layout="wide")
+st.title("Stock | Market Structure V37 (Intraday RVOL + SMC)")
 symbol_input = st.text_input("US-listed stock or ETF ticker", value=DEFAULT_SYMBOL, max_chars=16,
                              help="Enter one ticker, e.g. QQQ, AAPL, NVDA, MSFT, BRK.B").strip().upper()
 valid_symbol = bool(re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,14}", symbol_input))
 if not valid_symbol:
     st.error("Enter one valid US-listed ticker symbol (letters, numbers, dot or hyphen).")
+
+with st.expander('Intraday Entry Filter (Time + RVOL)', expanded=True):
+    fc1, fc2 = st.columns(2)
+    min_rvol = fc1.number_input("Minimum RVOL20", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
+    avoid_midday = fc2.checkbox("Avoid Midday Chop (11:30–15:00 ET)", value=True)
 
 with st.expander('Mechanical Risk & Position Sizing', expanded=False):
     rc1, rc2, rc3 = st.columns(3)
