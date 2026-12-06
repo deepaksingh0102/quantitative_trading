@@ -1,4 +1,4 @@
-"""Single-symbol Market Structure V37 (SMC + Intraday RVOL/Time Filter). One selected US-listed stock/ETF at a time.
+"""Single-symbol Market Structure V37 (SMC + Intraday RVOL/Time + 1m Scalping). One selected US-listed stock/ETF at a time.
 Descriptive market observations only; no validated trade signals.
 """
 import os
@@ -173,7 +173,7 @@ def price_action_features(df5: pd.DataFrame, prev: pd.DataFrame | None = None,
     return x
 
 
-def clean_price_chart(sym: str, x: pd.DataFrame) -> go.Figure:
+def clean_price_chart(sym: str, x: pd.DataFrame, show_psych_levels: bool = False) -> go.Figure:
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
                         row_heights=[0.78, 0.22], vertical_spacing=0.035)
     fig.add_trace(go.Candlestick(
@@ -218,6 +218,19 @@ def clean_price_chart(sym: str, x: pd.DataFrame) -> go.Figure:
         fig.add_annotation(x=1.005, xref='paper', y=float(price), yref='y',
                            text=f'{label} {price:.2f}', showarrow=False, xanchor='left',
                            font=dict(size=9, color=level_colors.get(label, '#64748b')))
+
+    # Psychological Half-Dollar & Whole-Dollar Levels (Ross Cameron)
+    if show_psych_levels:
+        step = 0.5 if (high - low) <= 8.0 else 1.0
+        p_start = np.ceil(low / step) * step
+        p = p_start
+        while p <= high:
+            is_whole = abs(p - round(p)) < 1e-6
+            fig.add_hline(y=float(p), line_dash='dot', line_width=0.8,
+                          line_color='rgba(100,116,139,0.45)' if not is_whole else 'rgba(71,85,105,0.65)',
+                          row=1, col=1)
+            p += step
+
     fig.update_layout(title=None, height=690,
                       margin=dict(l=42, r=115, t=12, b=30),
                       xaxis=dict(domain=[0, 1], rangeslider_visible=False, showgrid=False),
@@ -281,6 +294,47 @@ def v33_market_state(x):
     detail = (f'Close ${c:.2f} | VWAP ${vw:.2f} | EMA9 ${e9:.2f} | EMA20 ${e20:.2f} | '
               f'Prior 6m high ${high6:.2f}, low ${low6:.2f} | 14-bar ATR ${atr:.2f}')
     return {'state': state, 'detail': detail, 'direction': direction, 'atr': atr, 'playbook': playbook}
+
+
+def scalp_1m_setups(parts: list[pd.DataFrame], rr_target: float = 2.0) -> pd.DataFrame:
+    """Ross Cameron 1m Micro Pullback: Front-side (Close > EMA20, MACD open) + first 1m candle to make a new high."""
+    rows = []
+    for x in parts:
+        if len(x) < 25:
+            continue
+        o, h, l, c, e20, rvol = [x[k].to_numpy() for k in ['Open', 'High', 'Low', 'Close', 'EMA20', 'RVOL20']]
+        mac = x.EMA9 - x.EMA20
+        hist = (mac - mac.ewm(span=9, adjust=False).mean()).to_numpy()
+        idx = x.index
+        atr = pd.Series(np.maximum(h - l, np.maximum(abs(h - np.r_[c[0], c[:-1]]), abs(l - np.r_[c[0], c[:-1]])))).rolling(14).mean().to_numpy()
+
+        for i in range(20, len(x)):
+            a = atr[i]
+            if not np.isfinite(a) or a <= 0:
+                continue
+            # Front-side filter: holding above EMA20 and MACD histogram open (> 0)
+            front_side = c[i] > e20[i] and hist[i] > 0
+            if not front_side:
+                continue
+            # Micro pullback: prior bar was red or lower high, current bar breaks prior bar's high
+            pullback = (c[i - 1] <= o[i - 1]) or (h[i - 1] < h[i - 2])
+            new_high = c[i] > h[i - 1] and c[i] > o[i]
+            if pullback and new_high:
+                entry = float(c[i])
+                stop_dist = min(0.15, a) if entry < 20.0 else a
+                stop = entry - stop_dist
+                target = entry + rr_target * stop_dist
+                rv = float(rvol[i]) if np.isfinite(rvol[i]) else 1.0
+                rows.append({
+                    'Time ET': idx[i] + pd.Timedelta(minutes=1),
+                    'anchor': idx[i],
+                    'Pattern': '1m Micro Pullback (New High)',
+                    'RVOL': round(rv, 2),
+                    'Entry': round(entry, 2),
+                    'Stop': round(stop, 2),
+                    f'Target ({rr_target:.1f}R)': round(target, 2),
+                })
+    return pd.DataFrame(rows)
 
 
 def smc_market_mechanics(parts: list[pd.DataFrame]) -> dict:
@@ -351,7 +405,7 @@ def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5, avoid_mid
 
         for i in range(12, len(x) - 3):
             mins = idx[i].hour * 60 + idx[i].minute
-            if avoid_midday and (690 <= mins < 900):  # Skip 11:30 - 15:00 ET
+            if avoid_midday and (690 <= mins < 900):
                 continue
             a = atr[i]
             if not np.isfinite(a) or a <= 0:
@@ -368,7 +422,6 @@ def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5, avoid_mid
             if sweep_side == 0:
                 continue
 
-            # Require RVOL >= min_rvol on sweep or within next 3 bars + directional confirmation
             for k in range(i + 1, min(i + 4, len(x))):
                 rv = rvol[k] if np.isfinite(rvol[k]) else rvol[i]
                 if not np.isfinite(rv) or rv < min_rvol:
@@ -715,11 +768,13 @@ def render_symbol(symbol):
 
     mkt = v33_market_state(latest)
     bias_15m = htf_bias(day)
+    front_side_now = "FRONT-SIDE (Longs OK)" if (last.Close > last.EMA20 and last.EMA9 > last.EMA20) else "BACK-SIDE (Sit Out)"
+
     a, b, c, d = st.columns(4)
     a.metric(symbol, f'${last.Close:.2f}')
     b.metric('4-Regime Filter (1m)', mkt['state'] + ('*' if incomplete else ''), help=mkt['playbook'])
     c.metric('HTF Bias (15m)', bias_15m)
-    d.metric('Last completed ET', end.strftime('%b %d %H:%M'))
+    d.metric('Scalp Trend', front_side_now)
     st.caption(f"Regime Playbook: {mkt['playbook']} | {mkt['detail']}")
 
     # Mechanical 1% Risk & Position Sizing Panel
@@ -733,7 +788,7 @@ def render_symbol(symbol):
 
     if stale:
         st.warning('Delayed data: research observations may be stale.')
-    fig = clean_price_chart(symbol, x)
+    fig = clean_price_chart(symbol, x, show_psych_levels=show_psych_levels)
     events, metrics = gap_research(parts, rr_target=rr_target, risk_pct=risk_pct, regime=mkt['state'])
     if incomplete:
         st.caption(f'Data gaps: {len(missing)} minute(s). VWAP and trend context use available data only; details below.')
@@ -761,12 +816,31 @@ def render_symbol(symbol):
             hovertemplate='%{text} @ %{y:.2f}<extra></extra>', showlegend=False
         ), row=1, col=1)
 
+    scalps_df = pd.DataFrame()
+    if show_scalps:
+        scalps_df = scalp_1m_setups(parts, rr_target=rr_target)
+        if not scalps_df.empty:
+            fig.add_trace(go.Scatter(
+                x=scalps_df['anchor'], y=scalps_df['Entry'], mode='markers',
+                marker=dict(symbol='triangle-up', size=11, color='#10b981', line=dict(color='#064e3b', width=1)),
+                text=scalps_df['Pattern'] + ' | RVOL ' + scalps_df['RVOL'].astype(str),
+                hovertemplate='%{text} @ %{y:.2f}<extra></extra>', showlegend=False
+            ), row=1, col=1)
+
     book_rows = book_observations(parts)
     selected = [r for r in book_rows if r["layer"] in book_layers]
     draw_book(fig, selected, book_limit)
 
     st.plotly_chart(fig, use_container_width=True, key=f'chart_{symbol}', config={'scrollZoom': True, 'displaylogo': False})
-    st.caption('EMA9: amber | EMA20: blue | VWAP: purple | ★ Gold Star: High-Prob Intraday Setup (Sweep + RVOL + Time Filter)')
+    st.caption('EMA9: amber | EMA20: blue | VWAP: purple | ★ Gold Star: SMC+RVOL Setup | ▲ Green Triangle: 1m Micro Pullback Scalp')
+
+    if show_scalps:
+        st.subheader('1-Minute Micro Pullback Scalps (Front-Side Only)')
+        if scalps_df.empty:
+            st.write('No front-side 1m micro pullback setups detected yet.')
+        else:
+            scols = ['Time ET', 'Pattern', 'RVOL', 'Entry', 'Stop', f'Target ({rr_target:.1f}R)']
+            st.dataframe(scalps_df[scols].tail(10).iloc[::-1], hide_index=True, use_container_width=True)
 
     st.subheader('High-Probability Intraday Setups (Time + RVOL Filtered)')
     if setups_df.empty:
@@ -806,24 +880,26 @@ def render_symbol(symbol):
         st.caption(f'ATR ratio, recent volume acceleration and directional efficiency are descriptive only. Trade simulation uses 4 bps costs, 1 ATR stop, {rr_target:.1f}R target, 30-minute timeout; overlapping events are not independent.')
 
 
-st.set_page_config(page_title="Stock Market Structure V37 (SMC + RVOL)", layout="wide")
-st.title("Stock | Market Structure V37 (Intraday RVOL + SMC)")
+st.set_page_config(page_title="Stock Market Structure V37 (SMC + Scalping)", layout="wide")
+st.title("Stock | Market Structure V37 (Intraday RVOL + SMC + 1m Scalping)")
 symbol_input = st.text_input("US-listed stock or ETF ticker", value=DEFAULT_SYMBOL, max_chars=16,
                              help="Enter one ticker, e.g. QQQ, AAPL, NVDA, MSFT, BRK.B").strip().upper()
 valid_symbol = bool(re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,14}", symbol_input))
 if not valid_symbol:
     st.error("Enter one valid US-listed ticker symbol (letters, numbers, dot or hyphen).")
 
-with st.expander('Intraday Entry Filter (Time + RVOL)', expanded=True):
-    fc1, fc2 = st.columns(2)
-    min_rvol = fc1.number_input("Minimum RVOL20", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
-    avoid_midday = fc2.checkbox("Avoid Midday Chop (11:30–15:00 ET)", value=True)
+with st.expander('1-Minute Scalping & Intraday Entry Filter', expanded=True):
+    fc1, fc2, fc3, fc4 = st.columns(4)
+    show_scalps = fc1.checkbox("1m Micro Pullback Scalps", value=True)
+    show_psych_levels = fc2.checkbox("Half/Whole $ Levels", value=True)
+    min_rvol = fc3.number_input("Minimum RVOL20", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
+    avoid_midday = fc4.checkbox("Avoid Midday Chop (11:30–15:00 ET)", value=True)
 
 with st.expander('Mechanical Risk & Position Sizing', expanded=False):
     rc1, rc2, rc3 = st.columns(3)
     account_size = rc1.number_input("Account Size ($)", min_value=1000.0, value=100000.0, step=5000.0)
     risk_pct = rc2.number_input("Risk per Trade (%)", min_value=0.1, max_value=5.0, value=1.0, step=0.25)
-    rr_target = rc3.selectbox("Target R:R Ratio", [2.0, 3.0, 4.0], index=1)
+    rr_target = rc3.selectbox("Target R:R Ratio", [2.0, 3.0, 4.0], index=0)
 
 with st.expander('SMC & Market Mechanics Overlays', expanded=False):
     sc1, sc2, sc3, sc4, sc5 = st.columns(5)
