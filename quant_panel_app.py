@@ -881,6 +881,19 @@ def render_symbol(symbol):
 
 
 st.set_page_config(page_title="Stock Market Structure V37 (SMC + Scalping)", layout="wide")
+st.markdown(
+    """
+    <style>
+    [data-testid="stMetricValue"] {
+        font-size: 1.35rem;
+    }
+    [data-testid="stMetricLabel"] {
+        font-size: 0.85rem;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 st.title("Stock | Market Structure V37 (Intraday RVOL + SMC + 1m Scalping)")
 symbol_input = st.text_input("US-listed stock or ETF ticker", value=DEFAULT_SYMBOL, max_chars=16,
                              help="Enter one ticker, e.g. QQQ, AAPL, NVDA, MSFT, BRK.B").strip().upper()
