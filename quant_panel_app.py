@@ -353,7 +353,55 @@ def scalp_1m_setups(parts: list[pd.DataFrame], rr_target: float = 2.0,
                     'Status': status,
                 })
     return pd.DataFrame(rows)
+                        
+def bear_breakdown_setups(parts: list[pd.DataFrame], rr_target: float = 2.0,
+                          avoid_midday: bool = True, cooldown: int = 5) -> pd.DataFrame:
+    """Bearish 1m continuation: Close < VWAP & EMA20, EMA9 < EMA20, bounce + breakdown below prior bar low."""
+    rows = []
+    for x in parts:
+        if len(x) < 25:
+            continue
+        o, h, l, c, e9, e20, vw = [
+            x[k].to_numpy() for k in ['Open', 'High', 'Low', 'Close', 'EMA9', 'EMA20', 'VWAP']
+        ]
+        idx = x.index
+        atr = pd.Series(
+            np.maximum(h - l, np.maximum(abs(h - np.r_[c[0], c[:-1]]), abs(l - np.r_[c[0], c[:-1]])))
+        ).rolling(14).mean().to_numpy()
 
+        last_sig = -999
+        for i in range(20, len(x)):
+            if i - last_sig < cooldown:
+                continue
+            mins = idx[i].hour * 60 + idx[i].minute
+            if avoid_midday and (690 <= mins < 900):
+                continue
+            a = atr[i]
+            if not np.isfinite(a) or a <= 0:
+                continue
+
+            # Bearish trend alignment (no RVOL spike required)
+            if not (c[i] < vw[i] and c[i] < e20[i] and e9[i] < e20[i]):
+                continue
+
+            bounce = (c[i - 1] >= o[i - 1]) or (l[i - 1] > l[i - 2])
+            breakdown = (c[i] < l[i - 1]) and (c[i] < o[i])
+            if bounce and breakdown:
+                last_sig = i
+                entry = float(c[i])
+                stop = entry + a
+                target = entry - rr_target * a
+                status = _evaluate_outcome(h, l, i, -1, stop, target)
+                rows.append({
+                    'Time ET': idx[i] + pd.Timedelta(minutes=1),
+                    'anchor': idx[i],
+                    'Pattern': '1m Bear Breakdown',
+                    'Entry': round(entry, 2),
+                    'Stop': round(stop, 2),
+                    f'Target ({rr_target:.1f}R)': round(target, 2),
+                    'Status': status,
+                })
+    return pd.DataFrame(rows)
 
 def smc_market_mechanics(parts: list[pd.DataFrame]) -> dict:
     """Detect SMC concepts: BOS, CHoCH, Fair Value Gaps (FVG), Supply/Demand Zones (OB), and Liquidity Sweeps."""
