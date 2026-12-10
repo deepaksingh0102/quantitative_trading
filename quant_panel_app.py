@@ -411,15 +411,21 @@ def smc_market_mechanics(parts: list[pd.DataFrame]) -> dict:
     return {'fvgs': fvgs, 'zones': zones, 'events': events}
 
 
-def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5, avoid_midday: bool = True, rr_target: float = 3.0) -> pd.DataFrame:
-    """Filter Liquidity Sweeps + FVG/Structure confirmation by Time-of-Day, RVOL, and Outcome tracking."""
+def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5,
+                     avoid_midday: bool = True, rr_target: float = 2.0,
+                     trend_filter: bool = True) -> pd.DataFrame:
+    """Filter Liquidity Sweeps + Structure confirmation by Time-of-Day, RVOL, EMA9/20 + VWAP trend, and Outcome."""
     setups = []
     for x in parts:
         if len(x) < 25:
             continue
-        h, l, c, rvol = [x[k].to_numpy() for k in ['High', 'Low', 'Close', 'RVOL20']]
+        h, l, c, rvol, e9, e20, vw = [
+            x[k].to_numpy() for k in ['High', 'Low', 'Close', 'RVOL20', 'EMA9', 'EMA20', 'VWAP']
+        ]
         idx = x.index
-        atr = pd.Series(np.maximum(h - l, np.maximum(abs(h - np.r_[c[0], c[:-1]]), abs(l - np.r_[c[0], c[:-1]])))).rolling(14).mean().to_numpy()
+        atr = pd.Series(
+            np.maximum(h - l, np.maximum(abs(h - np.r_[c[0], c[:-1]]), abs(l - np.r_[c[0], c[:-1]])))
+        ).rolling(14).mean().to_numpy()
 
         for i in range(12, len(x) - 3):
             mins = idx[i].hour * 60 + idx[i].minute
@@ -445,24 +451,32 @@ def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5, avoid_mid
                 if not np.isfinite(rv) or rv < min_rvol:
                     continue
                 confirmed = (sweep_side == 1 and c[k] > h[i]) or (sweep_side == -1 and c[k] < l[i])
-                if confirmed:
-                    entry = float(c[k])
-                    stop = entry - sweep_side * a
-                    target = entry + sweep_side * rr_target * a
-                    status = _evaluate_outcome(h, l, k, sweep_side, stop, target)
-                    setups.append({
-                        'Time ET': idx[k] + pd.Timedelta(minutes=1),
-                        'anchor': idx[k],
-                        'Direction': 'LONG' if sweep_side == 1 else 'SHORT',
-                        'Trigger': 'Sweep + Break + RVOL',
-                        'RVOL': round(float(rv), 2),
-                        'Entry': round(entry, 2),
-                        'Stop (1-ATR)': round(stop, 2),
-                        f'Target ({rr_target:.1f}R)': round(target, 2),
-                        'Status': status,
-                        'side': sweep_side
-                    })
-                    break
+                if not confirmed:
+                    continue
+
+                if trend_filter:
+                    if sweep_side == 1 and not (c[k] > vw[k] and c[k] > e20[k] and e9[k] > e20[k]):
+                        continue
+                    if sweep_side == -1 and not (c[k] < vw[k] and c[k] < e20[k] and e9[k] < e20[k]):
+                        continue
+
+                entry = float(c[k])
+                stop = entry - sweep_side * a
+                target = entry + sweep_side * rr_target * a
+                status = _evaluate_outcome(h, l, k, sweep_side, stop, target)
+                setups.append({
+                    'Time ET': idx[k] + pd.Timedelta(minutes=1),
+                    'anchor': idx[k],
+                    'Direction': 'LONG' if sweep_side == 1 else 'SHORT',
+                    'Trigger': 'Trend Sweep + RVOL',
+                    'RVOL': round(float(rv), 2),
+                    'Entry': round(entry, 2),
+                    'Stop (1-ATR)': round(stop, 2),
+                    f'Target ({rr_target:.1f}R)': round(target, 2),
+                    'Status': status,
+                    'side': sweep_side
+                })
+                break
     return pd.DataFrame(setups)
 
 
