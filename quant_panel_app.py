@@ -923,6 +923,18 @@ def render_symbol(symbol):
                 text=scalps_df['Pattern'] + ' (' + scalps_df['Status'] + ') | RVOL ' + scalps_df['RVOL'].astype(str),
                 hovertemplate='%{text} @ %{y:.2f}<extra></extra>', showlegend=False
             ), row=1, col=1)
+    bear_df = pd.DataFrame()
+    if show_scalps:
+        bear_df = bear_breakdown_setups(parts, rr_target=rr_target, avoid_midday=avoid_midday)
+        if hide_stopped_setups and not bear_df.empty:
+            bear_df = bear_df[bear_df['Status'] != 'Stopped Out']
+        if not bear_df.empty:
+            fig.add_trace(go.Scatter(
+                x=bear_df['anchor'], y=bear_df['Entry'], mode='markers',
+                marker=dict(symbol='triangle-down', size=11, color='#ef4444', line=dict(color='#7f1d1d', width=1)),
+                text=bear_df['Pattern'] + ' (' + bear_df['Status'] + ')',
+                hovertemplate='%{text} @ %{y:.2f}<extra></extra>', showlegend=False
+            ), row=1, col=1)
 
     book_rows = book_observations(parts)
     selected = [r for r in book_rows if r["layer"] in book_layers]
