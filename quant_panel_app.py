@@ -864,6 +864,22 @@ def render_symbol(symbol):
     selected = [r for r in book_rows if r["layer"] in book_layers]
     draw_book(fig, selected, book_limit)
 
+    if not setups_df.empty:
+        latest_star = setups_df['anchor'].iloc[-1]
+        fig.add_vrect(
+            x0=latest_star, x1=x.index[-1],
+            fillcolor='rgba(234, 179, 8, 0.10)',  # Soft gold tint
+            line_width=0, layer='below', row=1, col=1
+        )
+
+    if not scalps_df.empty:
+        latest_tri = scalps_df['anchor'].iloc[-1]
+        fig.add_vrect(
+            x0=latest_tri, x1=x.index[-1],
+            fillcolor='rgba(16, 185, 129, 0.10)',  # Soft green tint
+            line_width=0, layer='below', row=1, col=1
+        )
+
     st.plotly_chart(fig, use_container_width=True, key=f'chart_{symbol}', config={'scrollZoom': True, 'displaylogo': False})
     st.caption('EMA9: amber | EMA20: blue | VWAP: purple | ★ Gold Star: SMC+RVOL Setup | ▲ Green Triangle: 1m Micro Pullback Scalp')
 
