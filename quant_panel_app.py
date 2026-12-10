@@ -459,6 +459,8 @@ def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5,
                         continue
                     if sweep_side == -1 and not (c[k] < vw[k] and c[k] < e20[k] and e9[k] < e20[k]):
                         continue
+                    if abs(c[k] - vw[k]) / a > 2.5:
+                        continue
 
                 entry = float(c[k])
                 stop = entry - sweep_side * a
