@@ -926,8 +926,6 @@ def render_symbol(symbol):
     bear_df = pd.DataFrame()
     if show_scalps:
         bear_df = bear_breakdown_setups(parts, rr_target=rr_target, avoid_midday=avoid_midday)
-        if hide_stopped_setups and not bear_df.empty:
-            bear_df = bear_df[bear_df['Status'] != 'Stopped Out']
         if not bear_df.empty:
             fig.add_trace(go.Scatter(
                 x=bear_df['anchor'], y=bear_df['Entry'], mode='markers',
