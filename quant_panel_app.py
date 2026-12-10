@@ -219,11 +219,9 @@ def clean_price_chart(sym: str, x: pd.DataFrame, show_psych_levels: bool = False
                            text=f'{label} {price:.2f}', showarrow=False, xanchor='left',
                            font=dict(size=9, color=level_colors.get(label, '#64748b')))
 
-    # Psychological Half-Dollar & Whole-Dollar Levels (Ross Cameron)
     if show_psych_levels:
         step = 0.5 if (high - low) <= 8.0 else 1.0
-        p_start = np.ceil(low / step) * step
-        p = p_start
+        p = np.ceil(low / step) * step
         while p <= high:
             is_whole = abs(p - round(p)) < 1e-6
             fig.add_hline(y=float(p), line_dash='dot', line_width=0.8,
@@ -296,8 +294,25 @@ def v33_market_state(x):
     return {'state': state, 'detail': detail, 'direction': direction, 'atr': atr, 'playbook': playbook}
 
 
-def scalp_1m_setups(parts: list[pd.DataFrame], rr_target: float = 2.0) -> pd.DataFrame:
-    """Ross Cameron 1m Micro Pullback: Front-side (Close > EMA20, MACD open) + first 1m candle to make a new high."""
+def _evaluate_outcome(h: np.ndarray, l: np.ndarray, start_idx: int, side: int, stop: float, target: float) -> str:
+    """Check subsequent bars in the segment to determine if a setup is Open, Target Hit, or Stopped Out."""
+    for m in range(start_idx + 1, len(h)):
+        if side == 1:
+            if l[m] <= stop:
+                return 'Stopped Out'
+            if h[m] >= target:
+                return 'Target Hit'
+        else:
+            if h[m] >= stop:
+                return 'Stopped Out'
+            if l[m] <= target:
+                return 'Target Hit'
+    return 'Open'
+
+
+def scalp_1m_setups(parts: list[pd.DataFrame], rr_target: float = 2.0,
+                    min_rvol: float = 1.5, avoid_midday: bool = True) -> pd.DataFrame:
+    """Ross Cameron 1m Micro Pullback: Front-side (Close > EMA20, MACD open) + RVOL/Midday filter + Outcome tracking."""
     rows = []
     for x in parts:
         if len(x) < 25:
@@ -309,14 +324,16 @@ def scalp_1m_setups(parts: list[pd.DataFrame], rr_target: float = 2.0) -> pd.Dat
         atr = pd.Series(np.maximum(h - l, np.maximum(abs(h - np.r_[c[0], c[:-1]]), abs(l - np.r_[c[0], c[:-1]])))).rolling(14).mean().to_numpy()
 
         for i in range(20, len(x)):
-            a = atr[i]
-            if not np.isfinite(a) or a <= 0:
+            mins = idx[i].hour * 60 + idx[i].minute
+            if avoid_midday and (690 <= mins < 900):
                 continue
-            # Front-side filter: holding above EMA20 and MACD histogram open (> 0)
+            a = atr[i]
+            rv = float(rvol[i]) if np.isfinite(rvol[i]) else 0.0
+            if not np.isfinite(a) or a <= 0 or rv < min_rvol:
+                continue
             front_side = c[i] > e20[i] and hist[i] > 0
             if not front_side:
                 continue
-            # Micro pullback: prior bar was red or lower high, current bar breaks prior bar's high
             pullback = (c[i - 1] <= o[i - 1]) or (h[i - 1] < h[i - 2])
             new_high = c[i] > h[i - 1] and c[i] > o[i]
             if pullback and new_high:
@@ -324,7 +341,7 @@ def scalp_1m_setups(parts: list[pd.DataFrame], rr_target: float = 2.0) -> pd.Dat
                 stop_dist = min(0.15, a) if entry < 20.0 else a
                 stop = entry - stop_dist
                 target = entry + rr_target * stop_dist
-                rv = float(rvol[i]) if np.isfinite(rvol[i]) else 1.0
+                status = _evaluate_outcome(h, l, i, 1, stop, target)
                 rows.append({
                     'Time ET': idx[i] + pd.Timedelta(minutes=1),
                     'anchor': idx[i],
@@ -333,6 +350,7 @@ def scalp_1m_setups(parts: list[pd.DataFrame], rr_target: float = 2.0) -> pd.Dat
                     'Entry': round(entry, 2),
                     'Stop': round(stop, 2),
                     f'Target ({rr_target:.1f}R)': round(target, 2),
+                    'Status': status,
                 })
     return pd.DataFrame(rows)
 
@@ -394,7 +412,7 @@ def smc_market_mechanics(parts: list[pd.DataFrame]) -> dict:
 
 
 def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5, avoid_midday: bool = True, rr_target: float = 3.0) -> pd.DataFrame:
-    """Filter Liquidity Sweeps + FVG/Structure confirmation by Time-of-Day and RVOL."""
+    """Filter Liquidity Sweeps + FVG/Structure confirmation by Time-of-Day, RVOL, and Outcome tracking."""
     setups = []
     for x in parts:
         if len(x) < 25:
@@ -431,6 +449,7 @@ def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5, avoid_mid
                     entry = float(c[k])
                     stop = entry - sweep_side * a
                     target = entry + sweep_side * rr_target * a
+                    status = _evaluate_outcome(h, l, k, sweep_side, stop, target)
                     setups.append({
                         'Time ET': idx[k] + pd.Timedelta(minutes=1),
                         'anchor': idx[k],
@@ -440,6 +459,7 @@ def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5, avoid_mid
                         'Entry': round(entry, 2),
                         'Stop (1-ATR)': round(stop, 2),
                         f'Target ({rr_target:.1f}R)': round(target, 2),
+                        'Status': status,
                         'side': sweep_side
                     })
                     break
@@ -777,6 +797,15 @@ def render_symbol(symbol):
     d.metric('Scalp Trend', front_side_now)
     st.caption(f"Regime Playbook: {mkt['playbook']} | {mkt['detail']}")
 
+    # Net Bias Summary Banner
+    bias_score = (1 if last.Close > last.VWAP else -1) + (1 if last.EMA9 > last.EMA20 else -1) + mkt['direction'] + (1 if 'BULLISH' in bias_15m else -1 if 'BEARISH' in bias_15m else 0)
+    if bias_score >= 2:
+        st.success(f"**NET BIAS: BULLISH** — Price holding above VWAP & EMAs ({mkt['state']} | {bias_15m}). Favor long pullbacks.")
+    elif bias_score <= -2:
+        st.error(f"**NET BIAS: BEARISH** — Price below VWAP & EMAs ({mkt['state']} | {bias_15m}). Sit out long scalps; favor shorts or wait for VWAP/EMA20 reclaim.")
+    else:
+        st.warning(f"**NET BIAS: NEUTRAL / CHOP** — Mixed timeframe signals ({mkt['state']} | {bias_15m}). Wait for a clean breakout.")
+
     # Mechanical 1% Risk & Position Sizing Panel
     atr_val = mkt['atr']
     dollar_risk = account_size * (risk_pct / 100.0)
@@ -808,22 +837,26 @@ def render_symbol(symbol):
         draw_smc(fig, smc, show_fvg, show_zones, show_bos, show_sweeps, limit=smc_limit)
 
     setups_df = high_prob_setups(parts, min_rvol=min_rvol, avoid_midday=avoid_midday, rr_target=rr_target)
+    if hide_stopped_setups and not setups_df.empty:
+        setups_df = setups_df[setups_df['Status'] != 'Stopped Out']
     if not setups_df.empty:
         fig.add_trace(go.Scatter(
             x=setups_df['anchor'], y=setups_df['Entry'], mode='markers',
             marker=dict(symbol='star', size=13, color='#eab308', line=dict(color='#000000', width=1)),
-            text=setups_df['Direction'] + ' | RVOL ' + setups_df['RVOL'].astype(str),
+            text=setups_df['Direction'] + ' (' + setups_df['Status'] + ') | RVOL ' + setups_df['RVOL'].astype(str),
             hovertemplate='%{text} @ %{y:.2f}<extra></extra>', showlegend=False
         ), row=1, col=1)
 
     scalps_df = pd.DataFrame()
     if show_scalps:
-        scalps_df = scalp_1m_setups(parts, rr_target=rr_target)
+        scalps_df = scalp_1m_setups(parts, rr_target=rr_target, min_rvol=min_rvol, avoid_midday=avoid_midday)
+        if hide_stopped_setups and not scalps_df.empty:
+            scalps_df = scalps_df[scalps_df['Status'] != 'Stopped Out']
         if not scalps_df.empty:
             fig.add_trace(go.Scatter(
                 x=scalps_df['anchor'], y=scalps_df['Entry'], mode='markers',
                 marker=dict(symbol='triangle-up', size=11, color='#10b981', line=dict(color='#064e3b', width=1)),
-                text=scalps_df['Pattern'] + ' | RVOL ' + scalps_df['RVOL'].astype(str),
+                text=scalps_df['Pattern'] + ' (' + scalps_df['Status'] + ') | RVOL ' + scalps_df['RVOL'].astype(str),
                 hovertemplate='%{text} @ %{y:.2f}<extra></extra>', showlegend=False
             ), row=1, col=1)
 
@@ -835,18 +868,18 @@ def render_symbol(symbol):
     st.caption('EMA9: amber | EMA20: blue | VWAP: purple | ★ Gold Star: SMC+RVOL Setup | ▲ Green Triangle: 1m Micro Pullback Scalp')
 
     if show_scalps:
-        st.subheader('1-Minute Micro Pullback Scalps (Front-Side Only)')
+        st.subheader('1-Minute Micro Pullback Scalps (Front-Side + RVOL Filtered)')
         if scalps_df.empty:
-            st.write('No front-side 1m micro pullback setups detected yet.')
+            st.write(f'No active/valid 1m micro pullback setups (RVOL >= {min_rvol:.1f}).')
         else:
-            scols = ['Time ET', 'Pattern', 'RVOL', 'Entry', 'Stop', f'Target ({rr_target:.1f}R)']
+            scols = ['Time ET', 'Pattern', 'RVOL', 'Entry', 'Stop', f'Target ({rr_target:.1f}R)', 'Status']
             st.dataframe(scalps_df[scols].tail(10).iloc[::-1], hide_index=True, use_container_width=True)
 
     st.subheader('High-Probability Intraday Setups (Time + RVOL Filtered)')
     if setups_df.empty:
-        st.write(f'No setups met the RVOL >= {min_rvol:.1f} and Time-of-Day criteria yet.')
+        st.write(f'No active/valid setups met RVOL >= {min_rvol:.1f} and Time-of-Day criteria.')
     else:
-        display_cols = ['Time ET', 'Direction', 'Trigger', 'RVOL', 'Entry', 'Stop (1-ATR)', f'Target ({rr_target:.1f}R)']
+        display_cols = ['Time ET', 'Direction', 'Trigger', 'RVOL', 'Entry', 'Stop (1-ATR)', f'Target ({rr_target:.1f}R)', 'Status']
         st.dataframe(setups_df[display_cols].iloc[::-1], hide_index=True, use_container_width=True)
 
     st.subheader('Reversal research & Trade Journal')
@@ -902,11 +935,12 @@ if not valid_symbol:
     st.error("Enter one valid US-listed ticker symbol (letters, numbers, dot or hyphen).")
 
 with st.expander('1-Minute Scalping & Intraday Entry Filter', expanded=True):
-    fc1, fc2, fc3, fc4 = st.columns(4)
+    fc1, fc2, fc3, fc4, fc5 = st.columns(5)
     show_scalps = fc1.checkbox("1m Micro Pullback Scalps", value=True)
     show_psych_levels = fc2.checkbox("Half/Whole $ Levels", value=True)
-    min_rvol = fc3.number_input("Minimum RVOL20", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
-    avoid_midday = fc4.checkbox("Avoid Midday Chop (11:30–15:00 ET)", value=True)
+    hide_stopped_setups = fc3.checkbox("Hide Stopped-Out Setups", value=True)
+    min_rvol = fc4.number_input("Minimum RVOL20", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
+    avoid_midday = fc5.checkbox("Avoid Midday Chop (11:30–15:00 ET)", value=True)
 
 with st.expander('Mechanical Risk & Position Sizing', expanded=False):
     rc1, rc2, rc3 = st.columns(3)
@@ -923,11 +957,11 @@ with st.expander('SMC & Market Mechanics Overlays', expanded=False):
     smc_limit = sc5.selectbox('Max SMC zones', [4, 6, 10], index=1)
 
 show_patterns = st.toggle('Show chart patterns', value=True)
-pattern_frames = st.multiselect('Pattern timeframes (minutes)', [1, 5], default=[1]) if show_patterns else []
+pattern_frames = st.multiselect('Pattern timeframes (minutes)', [1, 5], default=[5]) if show_patterns else []
 pattern_limit = st.selectbox('Maximum patterns on chart', [3, 5, 10], index=1) if show_patterns else 5
 
 with st.expander('Price action layers'):
-    book_layers = st.multiselect('Chart layers', ['Market cycles', 'Second entries', 'Failed breaks / retests', 'Candlesticks', 'Momentum divergence', 'Trend exhaustion', 'Volume / volatility', 'Measured moves'], default=['Market cycles', 'Failed breaks / retests', 'Trend exhaustion'])
+    book_layers = st.multiselect('Chart layers', ['Market cycles', 'Second entries', 'Failed breaks / retests', 'Candlesticks', 'Momentum divergence', 'Trend exhaustion', 'Volume / volatility', 'Measured moves'], default=['Failed breaks / retests', 'Trend exhaustion'])
     book_limit = st.selectbox('Maximum price action labels', [3, 5, 10, 20], index=1)
 
 live = st.toggle("Live updates", value=True)
