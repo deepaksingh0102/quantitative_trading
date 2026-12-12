@@ -1,10 +1,13 @@
 """Single-symbol Market Structure V37 (SMC + Intraday RVOL/Time + 1m Scalping). One selected US-listed stock/ETF at a time.
 Descriptive market observations only; no validated trade signals.
 """
+import json
 import os
 import re
 import time
+from dataclasses import dataclass, asdict, field
 from datetime import datetime, timedelta
+from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
@@ -29,6 +32,206 @@ def _secrets() -> tuple[str, str, str]:
         return str(os.environ.get(name, v) or default)
     return (_get("APCA_API_KEY_ID"), _get("APCA_API_SECRET_KEY"),
             _get("ALPACA_FEED", "sip") or "sip")
+
+
+@dataclass
+class TradeRecord:
+    trade_id: str
+    timestamp: str
+    symbol: str
+    setup_name: str
+    regime: str
+    direction: str
+    entry_price: float
+    stop_price: float
+    target_price: float
+    position_size: int
+    risk_dollars: float
+    pnl: float = 0.0
+    r_multiple: float = 0.0
+    followed_signal: bool = True
+    honored_stop: bool = True
+    honored_size: bool = True
+    notes: str = ""
+
+
+@dataclass
+class TradeBlock:
+    block_key: str
+    block_id: int
+    symbol: str
+    setup_name: str
+    target_sample_size: int = 20
+    locked_risk_per_trade: float = 100.0
+    max_daily_loss_r: float = 5.0
+    is_locked: bool = True
+    trades: List[TradeRecord] = field(default_factory=list)
+
+    @property
+    def trades_completed(self) -> int:
+        return len(self.trades)
+
+    @property
+    def is_complete(self) -> bool:
+        return self.trades_completed >= self.target_sample_size
+
+    @property
+    def adherence_score(self) -> float:
+        if not self.trades:
+            return 100.0
+        compliant = sum(
+            1 for t in self.trades
+            if t.followed_signal and t.honored_stop and t.honored_size
+        )
+        return round((compliant / len(self.trades)) * 100.0, 1)
+
+    @property
+    def win_rate(self) -> float:
+        if not self.trades:
+            return 0.0
+        wins = sum(1 for t in self.trades if t.r_multiple > 0)
+        return round((wins / len(self.trades)) * 100.0, 1)
+
+    @property
+    def expectancy_r(self) -> float:
+        if not self.trades:
+            return 0.0
+        return round(sum(t.r_multiple for t in self.trades) / len(self.trades), 3)
+
+    @property
+    def net_pnl(self) -> float:
+        return round(sum(t.pnl for t in self.trades), 2)
+
+
+class MultiTickerGuardrail:
+    """Calibrated 20-Trade Block & Execution Adherence Engine (Douglas Framework)."""
+
+    def __init__(self, state_file: str = "block_states.json"):
+        self.state_file = state_file
+        self.blocks: Dict[str, TradeBlock] = self._load()
+
+    def _load(self) -> Dict[str, TradeBlock]:
+        try:
+            with open(self.state_file, "r") as f:
+                raw = json.load(f)
+            loaded = {}
+            for key, bdata in raw.items():
+                trades = [TradeRecord(**t) for t in bdata.pop("trades", [])]
+                loaded[key] = TradeBlock(**bdata, trades=trades)
+            return loaded
+        except (FileNotFoundError, json.JSONDecodeError, TypeError):
+            return {}
+
+    def save(self):
+        serializable = {k: asdict(v) for k, v in self.blocks.items()}
+        with open(self.state_file, "w") as f:
+            json.dump(serializable, f, indent=2)
+
+    def get_or_create_block(
+        self,
+        symbol: str,
+        setup_name: str,
+        locked_risk: float = 100.0,
+        max_daily_loss_r: float = 5.0
+    ) -> TradeBlock:
+        key = f"{symbol}_{setup_name}"
+        if key not in self.blocks:
+            self.blocks[key] = TradeBlock(
+                block_key=key,
+                block_id=1,
+                symbol=symbol,
+                setup_name=setup_name,
+                locked_risk_per_trade=float(locked_risk),
+                max_daily_loss_r=float(max_daily_loss_r)
+            )
+            self.save()
+        return self.blocks[key]
+
+    def calculate_locked_shares(self, block: TradeBlock, entry_price: float, stop_price: float) -> int:
+        risk_per_share = abs(entry_price - stop_price)
+        if risk_per_share <= 0:
+            return 0
+        return max(1, int(block.locked_risk_per_trade // risk_per_share))
+
+    def check_pre_trade_clearance(
+        self,
+        symbol: str,
+        setup_name: str,
+        proposed_risk: float,
+        has_valid_signal: bool,
+        default_locked_risk: float = 100.0,
+        max_daily_loss_r: float = 5.0
+    ) -> tuple[bool, str]:
+        block = self.get_or_create_block(
+            symbol, setup_name,
+            locked_risk=default_locked_risk,
+            max_daily_loss_r=max_daily_loss_r
+        )
+
+        # 1. Sample Size Lock (Force post-block review at trade #20)
+        if block.is_complete:
+            return (
+                False,
+                f"BLOCK COMPLETE ({block.trades_completed}/{block.target_sample_size}) for {block.block_key}. "
+                f"Expectancy: {block.expectancy_r:+.3f}R | Adherence: {block.adherence_score}%. "
+                f"Review metrics before advancing to Block #{block.block_id + 1}."
+            )
+
+        # 2. Signal Purity Rule (No random / non-signal entries)
+        if not has_valid_signal:
+            return False, f"REJECTED [{symbol}]: No active system signal. Random variables prohibited."
+
+        # 3. Euphoria Guardrail (Strict Position Size Lock)
+        if proposed_risk > block.locked_risk_per_trade * 1.03:
+            return (
+                False,
+                f"REJECTED [{symbol}]: Proposed risk (${proposed_risk:.2f}) exceeds locked "
+                f"block risk (${block.locked_risk_per_trade:.2f})."
+            )
+
+        # 4. Daily Portfolio Tail Circuit Breaker (-5R default)
+        today_str = datetime.now(ET).strftime("%Y-%m-%d")
+        daily_r = sum(
+            t.r_multiple for b in self.blocks.values()
+            for t in b.trades if t.timestamp.startswith(today_str)
+        )
+        if daily_r <= -abs(block.max_daily_loss_r):
+            return (
+                False,
+                f"CIRCUIT BREAKER: Daily loss limit ({daily_r:.2f}R <= -{block.max_daily_loss_r:.1f}R) reached."
+            )
+
+        return True, "CLEARED"
+
+    def log_closed_trade(self, trade: TradeRecord):
+        block = self.get_or_create_block(
+            trade.symbol, trade.setup_name, locked_risk=trade.risk_dollars
+        )
+        block.trades.append(trade)
+        self.save()
+
+    def advance_to_next_block(
+        self,
+        symbol: str,
+        setup_name: str,
+        new_locked_risk: Optional[float] = None,
+        max_daily_loss_r: Optional[float] = None
+    ) -> TradeBlock:
+        key = f"{symbol}_{setup_name}"
+        old = self.blocks[key]
+        next_risk = float(new_locked_risk) if new_locked_risk is not None else old.locked_risk_per_trade
+        next_cap = float(max_daily_loss_r) if max_daily_loss_r is not None else old.max_daily_loss_r
+        self.blocks[key] = TradeBlock(
+            block_key=key,
+            block_id=old.block_id + 1,
+            symbol=symbol,
+            setup_name=setup_name,
+            locked_risk_per_trade=next_risk,
+            max_daily_loss_r=next_cap
+        )
+        self.save()
+        return self.blocks[key]
+
 
 
 def alpaca_get(path: str, params: dict, tries: int = 4) -> dict:
@@ -173,6 +376,32 @@ def price_action_features(df5: pd.DataFrame, prev: pd.DataFrame | None = None,
     return x
 
 
+
+def render_block_hud(fig: go.Figure, block: TradeBlock) -> go.Figure:
+    """Overlay the 20-Trade Mechanical Block & Execution Adherence HUD onto the Plotly chart."""
+    color = "#10b981" if block.adherence_score >= 95 else ("#f59e0b" if block.adherence_score >= 85 else "#ef4444")
+    state_tag = "LOCKED (REVIEW DUE)" if block.is_complete else "ACTIVE"
+    hud_text = (
+        f"<b>{block.symbol} | {block.setup_name} (Block #{block.block_id} • {state_tag})</b>  |  "
+        f"Sample: <b>{block.trades_completed}/{block.target_sample_size}</b>  |  "
+        f"Adherence: <span style='color:{color}'><b>{block.adherence_score}%</b></span>  |  "
+        f"Win Rate: <b>{block.win_rate}%</b>  |  "
+        f"Expectancy: <b>{block.expectancy_r:+.3f}R</b> (${block.net_pnl:+.2f})"
+    )
+    fig.add_annotation(
+        xref="paper", yref="paper",
+        x=0.0, y=1.065,
+        text=hud_text,
+        showarrow=False,
+        font=dict(size=11.5, color="#f8fafc"),
+        bgcolor="rgba(15, 23, 42, 0.90)",
+        bordercolor=color,
+        borderwidth=1.2,
+        borderpad=6
+    )
+    return fig
+
+
 def clean_price_chart(sym: str, x: pd.DataFrame, show_psych_levels: bool = False) -> go.Figure:
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
                         row_heights=[0.78, 0.22], vertical_spacing=0.035)
@@ -230,7 +459,7 @@ def clean_price_chart(sym: str, x: pd.DataFrame, show_psych_levels: bool = False
             p += step
 
     fig.update_layout(title=None, height=690,
-                      margin=dict(l=42, r=115, t=12, b=30),
+                      margin=dict(l=42, r=115, t=42, b=30),
                       xaxis=dict(domain=[0, 1], rangeslider_visible=False, showgrid=False),
                       xaxis2=dict(domain=[0, 1], rangeslider_visible=False,
                                   tickformat='%H:%M', showgrid=False),
@@ -954,8 +1183,134 @@ def render_symbol(symbol):
             line_width=0, layer='below', row=1, col=1
         )
 
+    guard = MultiTickerGuardrail("block_states.json")
+    default_1r_dollars = round(account_size * (risk_pct / 100.0), 2)
+    active_block = guard.get_or_create_block(
+        symbol, active_setup_name,
+        locked_risk=default_1r_dollars,
+        max_daily_loss_r=max_daily_loss_r
+    )
+    if show_block_hud:
+        render_block_hud(fig, active_block)
+
     st.plotly_chart(fig, use_container_width=True, key=f'chart_{symbol}', config={'scrollZoom': True, 'displaylogo': False})
     st.caption('EMA9: amber | EMA20: blue | VWAP: purple | ★ Gold Star: SMC+RVOL Setup | ▲ Green Triangle: 1m Micro Pullback Scalp')
+
+    # 20-Trade Mechanical Block & Execution Adherence Module
+    with st.expander(
+        f"20-Trade Mechanical Block & Guardrail ({symbol} • {active_setup_name} — {active_block.trades_completed}/{active_block.target_sample_size})",
+        expanded=True
+    ):
+        bm1, bm2, bm3, bm4, bm5 = st.columns(5)
+        bm1.metric("Block Sample", f"{active_block.trades_completed} / {active_block.target_sample_size}",
+                   delta="REVIEW DUE" if active_block.is_complete else "LOCKED PARAMS")
+        bm2.metric("Adherence Score", f"{active_block.adherence_score:.1f}%")
+        bm3.metric("Block Expectancy", f"{active_block.expectancy_r:+.3f}R")
+        bm4.metric("Block Net P&L", f"${active_block.net_pnl:+.2f}")
+        bm5.metric("Locked 1R Risk", f"${active_block.locked_risk_per_trade:,.2f}")
+
+        # Determine if an active system signal is currently present for pre-trade clearance
+        latest_sig_row = None
+        if active_setup_name == "SMC_RVOL_GoldStar" and not setups_df.empty:
+            latest_sig_row = setups_df.iloc[-1]
+        elif active_setup_name == "1m_Micro_Pullback" and not scalps_df.empty:
+            latest_sig_row = scalps_df.iloc[-1]
+        elif active_setup_name == "1m_Bear_Breakdown" and not bear_df.empty:
+            latest_sig_row = bear_df.iloc[-1]
+
+        has_valid_sig = latest_sig_row is not None and str(latest_sig_row.get("Status", "")) == "Open"
+        suggested_entry = float(latest_sig_row["Entry"]) if latest_sig_row is not None else float(last.Close)
+        suggested_stop = float(latest_sig_row["Stop"] if "Stop" in latest_sig_row else latest_sig_row.get("Stop (1-ATR)", last.Close - max(atr_val, 0.05))) if latest_sig_row is not None else round(float(last.Close - max(atr_val, 0.05)), 2)
+        target_col = next((c for c in (latest_sig_row.index if latest_sig_row is not None else []) if str(c).startswith("Target")), None)
+        suggested_target = float(latest_sig_row[target_col]) if (latest_sig_row is not None and target_col) else round(float(last.Close + rr_target * max(atr_val, 0.05)), 2)
+        locked_qty = guard.calculate_locked_shares(active_block, suggested_entry, suggested_stop)
+        proposed_risk_amt = round(locked_qty * abs(suggested_entry - suggested_stop), 2)
+
+        cleared, clearance_msg = guard.check_pre_trade_clearance(
+            symbol=symbol,
+            setup_name=active_setup_name,
+            proposed_risk=proposed_risk_amt,
+            has_valid_signal=has_valid_sig,
+            default_locked_risk=default_1r_dollars,
+            max_daily_loss_r=max_daily_loss_r
+        )
+        if cleared:
+            st.success(f"**PRE-TRADE GATE CLEARED:** Active `{active_setup_name}` signal @ `${suggested_entry:.2f}` | Locked Size: `{locked_qty} sh` (`${proposed_risk_amt:.2f}` risk)")
+        else:
+            st.info(f"**PRE-TRADE GATE:** {clearance_msg}")
+
+        if active_block.is_complete:
+            st.warning(
+                f"Block #{active_block.block_id} has reached {active_block.target_sample_size} trades. "
+                "Review Adherence Score and Expectancy before unlocking the next 20-trade sample."
+            )
+            adv_c1, adv_c2 = st.columns([2, 1])
+            next_risk_input = adv_c1.number_input(
+                "Next Block Locked 1R Risk ($)",
+                min_value=10.0,
+                value=float(active_block.locked_risk_per_trade),
+                step=25.0,
+                key=f"next_risk_{symbol}_{active_setup_name}"
+            )
+            if adv_c2.button("Unlock Next 20-Trade Block", key=f"unlock_{symbol}_{active_setup_name}"):
+                guard.advance_to_next_block(symbol, active_setup_name, new_locked_risk=next_risk_input, max_daily_loss_r=max_daily_loss_r)
+                st.rerun()
+        else:
+            with st.form(key=f"log_trade_form_{symbol}_{active_setup_name}", clear_on_submit=True):
+                st.caption("Log Executed Trade into Current 20-Trade Block")
+                lc1, lc2, lc3, lc4 = st.columns(4)
+                t_dir = lc1.selectbox("Direction", ["LONG", "SHORT"], index=0)
+                t_entry = lc2.number_input("Entry ($)", min_value=0.01, value=round(suggested_entry, 2), step=0.01)
+                t_stop = lc3.number_input("Stop ($)", min_value=0.01, value=round(suggested_stop, 2), step=0.01)
+                t_exit = lc4.number_input("Exit ($)", min_value=0.01, value=round(suggested_target, 2), step=0.01)
+
+                lc5, lc6, lc7, lc8 = st.columns(4)
+                t_qty = lc5.number_input("Shares Executed", min_value=1, value=max(1, locked_qty), step=1)
+                c_sig = lc6.checkbox("Followed Valid Signal", value=True)
+                c_stp = lc7.checkbox("Honored Hard Stop", value=True)
+                c_siz = lc8.checkbox("Honored Locked Size", value=True)
+
+                t_notes = st.text_input("Execution Notes (optional)", value="")
+                submitted = st.form_submit_button("Record Trade in 20-Trade Block")
+                if submitted:
+                    risk_per_sh = max(abs(t_entry - t_stop), 0.01)
+                    risk_usd = round(risk_per_sh * t_qty, 2)
+                    side_sign = 1 if t_dir == "LONG" else -1
+                    pnl_usd = round((t_exit - t_entry) * side_sign * t_qty, 2)
+                    r_mult = round(pnl_usd / active_block.locked_risk_per_trade, 3) if active_block.locked_risk_per_trade > 0 else 0.0
+                    size_compliant = c_siz and (risk_usd <= active_block.locked_risk_per_trade * 1.03)
+                    rec = TradeRecord(
+                        trade_id=f"{symbol}-{active_block.block_id}-{active_block.trades_completed + 1}",
+                        timestamp=datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S"),
+                        symbol=symbol,
+                        setup_name=active_setup_name,
+                        regime=mkt["state"],
+                        direction=t_dir,
+                        entry_price=float(t_entry),
+                        stop_price=float(t_stop),
+                        target_price=float(t_exit),
+                        position_size=int(t_qty),
+                        risk_dollars=risk_usd,
+                        pnl=pnl_usd,
+                        r_multiple=r_mult,
+                        followed_signal=bool(c_sig),
+                        honored_stop=bool(c_stp),
+                        honored_size=bool(size_compliant),
+                        notes=t_notes.strip()
+                    )
+                    guard.log_closed_trade(rec)
+                    st.rerun()
+
+        if active_block.trades:
+            block_df = pd.DataFrame([asdict(t) for t in active_block.trades])
+            show_bcols = ["trade_id", "timestamp", "direction", "entry_price", "stop_price", "position_size", "r_multiple", "pnl", "followed_signal", "honored_stop", "honored_size", "notes"]
+            st.dataframe(block_df[show_bcols].iloc[::-1], hide_index=True, use_container_width=True)
+            st.download_button(
+                f"Export {symbol} Block #{active_block.block_id} CSV",
+                block_df.to_csv(index=False),
+                f"{symbol}_{active_setup_name}_block{active_block.block_id}.csv",
+                key=f"dl_{symbol}_{active_setup_name}_{active_block.block_id}"
+            )
 
     if show_scalps:
         st.subheader('1-Minute Micro Pullback Scalps (Front-Side + RVOL Filtered)')
@@ -1032,11 +1387,14 @@ with st.expander('1-Minute Scalping & Intraday Entry Filter', expanded=True):
     min_rvol = fc4.number_input("Minimum RVOL20", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
     avoid_midday = fc5.checkbox("Avoid Midday Chop (11:30–15:00 ET)", value=True)
 
-with st.expander('Mechanical Risk & Position Sizing', expanded=False):
-    rc1, rc2, rc3 = st.columns(3)
+with st.expander('Mechanical Risk & Position Sizing & 20-Trade Block', expanded=False):
+    rc1, rc2, rc3, rc4, rc5, rc6 = st.columns(6)
     account_size = rc1.number_input("Account Size ($)", min_value=1000.0, value=100000.0, step=5000.0)
     risk_pct = rc2.number_input("Risk per Trade (%)", min_value=0.1, max_value=5.0, value=1.0, step=0.25)
     rr_target = rc3.selectbox("Target R:R Ratio", [2.0, 3.0, 4.0], index=0)
+    active_setup_name = rc4.selectbox("Tracked Block Setup", ["SMC_RVOL_GoldStar", "1m_Micro_Pullback", "1m_Bear_Breakdown"], index=0)
+    max_daily_loss_r = rc5.number_input("Daily Tail Cap (R)", min_value=2.0, max_value=15.0, value=5.0, step=0.5)
+    show_block_hud = rc6.checkbox("Show Block HUD", value=True)
 
 with st.expander('SMC & Market Mechanics Overlays', expanded=False):
     sc1, sc2, sc3, sc4, sc5 = st.columns(5)
