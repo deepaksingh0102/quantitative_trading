@@ -608,10 +608,9 @@ def scalp_1m_setups(parts: list[pd.DataFrame], rr_target: float = 2.0,
             front_side = c[i] > e20[i] and c[i] > vw[i] and hist[i] > 0
             if not front_side:
                 continue
-            if use_cardwell_rsi:
-                rmin = rsi_min[i] if np.isfinite(rsi_min[i]) else 50.0
-                if rmin < 40.0:
-                    continue
+            r_cur = float(rsi_now[i]) if np.isfinite(rsi_now[i]) else 55.0
+            if use_cardwell_rsi and r_cur <= 50.0:
+                continue
             pullback = (c[i - 1] <= o[i - 1]) or (h[i - 1] < h[i - 2])
             new_high = c[i] > h[i - 1] and c[i] > o[i]
             if pullback and new_high:
@@ -701,19 +700,19 @@ def bear_breakdown_setups(parts: list[pd.DataFrame], rr_target: float = 2.0,
                           min_rvol: float = 1.5, avoid_midday: bool = True,
                           use_cardwell_rsi: bool = True, use_downs_trail: bool = True,
                           cooldown: int = 4) -> pd.DataFrame:
-    """Hybrid V38 Cardwell Bear-Regime Short Engine (Red Triangle ▼):
-    Back-side / Bearish trend (Close < EMA20 & VWAP, EMA9 < EMA20, MACD hist < 0)
-    + RVOL20 & Midday filter + Cardwell RSI Bear Range Gate (trailing 30m RSI14 <= 60)
+    """Hybrid V38 Bear-Regime Short Engine (Red Triangle ▼):
+    Bearish trend alignment (Close < EMA20 & VWAP, EMA9 < EMA20, MACD hist < 0)
+    + Live RSI14 < 50 Bear Momentum Gate (avoids 30-bar morning lag)
+    + High-RVOL Midday Trend Override (allows strong midday trend selloffs when RVOL >= max(min_rvol, 1.5))
     + Ed Downs ATR Eighths Trailing Stop Ratchet.
     """
     rows = []
     for x in parts:
-        if len(x) < 30:
+        if len(x) < 25:
             continue
         o, h, l, c, e9, e20, vw, rvol = [
             x[k].to_numpy() for k in ['Open', 'High', 'Low', 'Close', 'EMA9', 'EMA20', 'VWAP', 'RVOL20']
         ]
-        rsi_max = x['RSI30_Max'].to_numpy() if 'RSI30_Max' in x.columns else np.full(len(x), 50.0)
         rsi_now = x['RSI14'].to_numpy() if 'RSI14' in x.columns else np.full(len(x), 45.0)
         mac = x.EMA9 - x.EMA20
         hist = (mac - mac.ewm(span=9, adjust=False).mean()).to_numpy()
@@ -723,24 +722,25 @@ def bear_breakdown_setups(parts: list[pd.DataFrame], rr_target: float = 2.0,
         ).rolling(14).mean().to_numpy()
 
         last_sig = -999
-        for i in range(25, len(x)):
+        for i in range(20, len(x)):
             if i - last_sig < cooldown:
-                continue
-            mins = idx[i].hour * 60 + idx[i].minute
-            if avoid_midday and (690 <= mins < 900):
                 continue
             a = atr[i]
             rv = float(rvol[i]) if np.isfinite(rvol[i]) else 0.0
             if not np.isfinite(a) or a <= 0 or rv < min_rvol:
                 continue
+            mins = idx[i].hour * 60 + idx[i].minute
+            is_midday = 690 <= mins < 900
+            # Allow midday signals ONLY when institutional RVOL >= 1.5 and trend is cleanly separated
+            if avoid_midday and is_midday and rv < max(min_rvol, 1.5):
+                continue
             if not (c[i] < vw[i] and c[i] < e20[i] and e9[i] < e20[i] and hist[i] < 0):
                 continue
-            if use_cardwell_rsi:
-                rmax = rsi_max[i] if np.isfinite(rsi_max[i]) else 50.0
-                if rmax > 60.0:
-                    continue
+            r_cur = float(rsi_now[i]) if np.isfinite(rsi_now[i]) else 45.0
+            if use_cardwell_rsi and r_cur >= 50.0:
+                continue
 
-            bounce = (c[i - 1] >= o[i - 1]) or (l[i - 1] > l[i - 2])
+            bounce = (c[i - 1] >= o[i - 1]) or (l[i - 1] > l[i - 2]) or (h[i - 1] >= e9[i - 1])
             breakdown = (c[i] < l[i - 1]) and (c[i] < o[i])
             if bounce and breakdown:
                 last_sig = i
@@ -752,13 +752,12 @@ def bear_breakdown_setups(parts: list[pd.DataFrame], rr_target: float = 2.0,
                 status, trail_stop, _ = _evaluate_outcome(
                     h, l, i, -1, stop, target, trail_eighths=use_downs_trail
                 )
-                r_now_val = round(float(rsi_now[i]), 1) if np.isfinite(rsi_now[i]) else 50.0
                 rows.append({
                     'Time ET': idx[i] + pd.Timedelta(minutes=1),
                     'anchor': idx[i],
-                    'Pattern': 'Hybrid V38 Bear Breakdown' if use_cardwell_rsi else '1m Bear Breakdown',
+                    'Pattern': 'Hybrid V38 Bear Breakdown',
                     'RVOL': round(rv, 2),
-                    'RSI14': r_now_val,
+                    'RSI14': round(r_cur, 1),
                     'Entry': round(entry, 2),
                     'Stop': round(stop, 2),
                     'Trail Stop': round(trail_stop, 2),
@@ -826,27 +825,66 @@ def smc_market_mechanics(parts: list[pd.DataFrame]) -> dict:
 def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5,
                      avoid_midday: bool = True, rr_target: float = 2.0,
                      trend_filter: bool = True) -> pd.DataFrame:
-    """Filter Liquidity Sweeps + Structure confirmation by Time-of-Day, RVOL, EMA9/20 + VWAP trend, and Outcome."""
+    """High-Probability Intraday Setups (Gold Star ★):
+    1) Trend Liquidity Sweep + Structure Confirmation on RVOL >= min_rvol
+    2) Opening Range (OR High/Low) Breakout/Breakdown + VWAP/EMA Alignment on RVOL >= min_rvol
+    """
     setups = []
     for x in parts:
         if len(x) < 25:
             continue
-        h, l, c, rvol, e9, e20, vw = [
-            x[k].to_numpy() for k in ['High', 'Low', 'Close', 'RVOL20', 'EMA9', 'EMA20', 'VWAP']
+        o, h, l, c, rvol, e9, e20, vw = [
+            x[k].to_numpy() for k in ['Open', 'High', 'Low', 'Close', 'RVOL20', 'EMA9', 'EMA20', 'VWAP']
         ]
+        or_hi = x['ORHigh'].to_numpy() if 'ORHigh' in x.columns else np.full(len(x), np.nan)
+        or_lo = x['ORLow'].to_numpy() if 'ORLow' in x.columns else np.full(len(x), np.nan)
         idx = x.index
         atr = pd.Series(
             np.maximum(h - l, np.maximum(abs(h - np.r_[c[0], c[:-1]]), abs(l - np.r_[c[0], c[:-1]])))
         ).rolling(14).mean().to_numpy()
 
-        for i in range(12, len(x) - 3):
-            mins = idx[i].hour * 60 + idx[i].minute
-            if avoid_midday and (690 <= mins < 900):
+        last_star = -999
+        for i in range(15, len(x) - 1):
+            if i - last_star < 6:
                 continue
+            mins = idx[i].hour * 60 + idx[i].minute
             a = atr[i]
+            rv_now = float(rvol[i]) if np.isfinite(rvol[i]) else 0.0
             if not np.isfinite(a) or a <= 0:
                 continue
+            if avoid_midday and (690 <= mins < 900) and rv_now < max(min_rvol, 1.8):
+                continue
 
+            # Trigger A: Opening Range Breakout / Breakdown with RVOL surge
+            if rv_now >= min_rvol and np.isfinite(or_hi[i]) and np.isfinite(or_lo[i]):
+                or_side = 0
+                if c[i] > or_hi[i] and c[i - 1] <= or_hi[i] and c[i] > vw[i] and e9[i] > e20[i]:
+                    or_side = 1
+                elif c[i] < or_lo[i] and c[i - 1] >= or_lo[i] and c[i] < vw[i] and e9[i] < e20[i]:
+                    or_side = -1
+                if or_side != 0:
+                    last_star = i
+                    entry = float(c[i])
+                    stop = entry - or_side * a
+                    target = entry + or_side * rr_target * a
+                    status, _, _ = _evaluate_outcome(h, l, i, or_side, stop, target, trail_eighths=False)
+                    setups.append({
+                        'Time ET': idx[i] + pd.Timedelta(minutes=1),
+                        'anchor': idx[i],
+                        'Direction': 'LONG' if or_side == 1 else 'SHORT',
+                        'Trigger': 'OR Breakout + RVOL' if or_side == 1 else 'OR Breakdown + RVOL',
+                        'RVOL': round(rv_now, 2),
+                        'Entry': round(entry, 2),
+                        'Stop (1-ATR)': round(stop, 2),
+                        f'Target ({rr_target:.1f}R)': round(target, 2),
+                        'Status': status,
+                        'side': or_side
+                    })
+                    continue
+
+            # Trigger B: 10-Bar Liquidity Sweep + Structure Confirmation
+            if i >= len(x) - 3:
+                continue
             hi10 = np.max(h[i - 10:i])
             lo10 = np.min(l[i - 10:i])
             sweep_side = 0
@@ -854,7 +892,6 @@ def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5,
                 sweep_side = 1
             elif h[i] > hi10 and c[i] < hi10:
                 sweep_side = -1
-
             if sweep_side == 0:
                 continue
 
@@ -865,15 +902,13 @@ def high_prob_setups(parts: list[pd.DataFrame], min_rvol: float = 1.5,
                 confirmed = (sweep_side == 1 and c[k] > h[i]) or (sweep_side == -1 and c[k] < l[i])
                 if not confirmed:
                     continue
-
                 if trend_filter:
                     if sweep_side == 1 and not (c[k] > vw[k] and c[k] > e20[k] and e9[k] > e20[k]):
                         continue
                     if sweep_side == -1 and not (c[k] < vw[k] and c[k] < e20[k] and e9[k] < e20[k]):
                         continue
-                    if abs(c[k] - vw[k]) / a > 2.5:
-                        continue
 
+                last_star = k
                 entry = float(c[k])
                 stop = entry - sweep_side * a
                 target = entry + sweep_side * rr_target * a
@@ -1507,9 +1542,9 @@ def render_symbol(symbol):
             st.dataframe(scalps_df[scols].tail(10).iloc[::-1], hide_index=True, use_container_width=True)
 
     if show_bear_scalps:
-        st.subheader('Hybrid V38 1-Minute Bear Breakdowns (Cardwell Bear RSI <= 60 + Downs ATR Eighths Trail)')
+        st.subheader('Hybrid V38 1-Minute Bear Breakdowns (RSI < 50 + Downs ATR Eighths Trail)')
         if bear_df.empty:
-            st.write(f'No active/valid Hybrid V38 bear breakdowns (RVOL >= {min_rvol:.1f}, RSI <= 60).')
+            st.write(f'No active/valid Hybrid V38 bear breakdowns (RVOL >= {min_rvol:.1f}, RSI < 50).')
         else:
             eff_rr = max(rr_target, 3.0) if use_downs_trail else rr_target
             bcols = ['Time ET', 'Pattern', 'RVOL', 'RSI14', 'Entry', 'Stop', 'Trail Stop', f'Target ({eff_rr:.1f}R)', 'Status']
@@ -1592,16 +1627,16 @@ if not valid_symbol:
 with st.expander('V38 Hybrid Scalping & Book-Validated Entry Filters', expanded=True):
     fc1, fc2, fc3, fc4 = st.columns(4)
     show_scalps = fc1.checkbox("Hybrid V38 Micro Pullback (▲)", value=True)
-    use_cardwell_rsi = fc2.checkbox("Cardwell RSI Regime Gate", value=True, help="Hayden/Cardwell: requires 30-bar RSI(14) >= 40 for Longs and <= 60 for Shorts")
+    use_cardwell_rsi = fc2.checkbox("RSI Momentum Gate (>50 / <50)", value=True, help="Requires RSI(14) > 50 for Long Pullbacks and RSI(14) < 50 for Bear Breakdowns")
     use_downs_trail = fc3.checkbox("Ed Downs ATR Eighths Trail", value=True, help="Ratchets stop in 0.25R increments after +0.75R up to 3.0R")
     show_wsc_flow = fc4.checkbox("WSC Smart Money Flow (PM ◆)", value=True, help="Late-day 14:30-15:45 ET institutional flow vs opening 30m retail move")
 
     fc5, fc6, fc7, fc8 = st.columns(4)
     min_rvol = fc5.number_input("Minimum RVOL20", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
     avoid_midday = fc6.checkbox("Avoid Midday Chop (11:30–15:00 ET)", value=True)
-    show_psych_levels = fc7.checkbox("Half/Whole $ Levels", value=True)
-    hide_stopped_setups = fc8.checkbox("Hide Stopped-Out Setups", value=True)
-    show_bear_scalps = st.checkbox("Hybrid V38 Bear Breakdowns (▼ — Cardwell RSI <= 60 + RVOL)", value=True)
+    show_psych_levels = fc7.checkbox("Half/Whole $ Levels", value=False)
+    hide_stopped_setups = fc8.checkbox("Hide Stopped-Out Setups", value=False)
+    show_bear_scalps = st.checkbox("Hybrid V38 Bear Breakdowns (▼ — RSI < 50 + RVOL)", value=True)
 
 with st.expander('Mechanical Risk & Position Sizing & 20-Trade Block', expanded=False):
     rc1, rc2, rc3, rc4, rc5, rc6 = st.columns(6)
@@ -1614,18 +1649,18 @@ with st.expander('Mechanical Risk & Position Sizing & 20-Trade Block', expanded=
 
 with st.expander('SMC & Market Mechanics Overlays', expanded=False):
     sc1, sc2, sc3, sc4, sc5 = st.columns(5)
-    show_fvg = sc1.checkbox('Fair Value Gaps (FVG)', value=True)
-    show_zones = sc2.checkbox('Supply & Demand Zones', value=True)
+    show_fvg = sc1.checkbox('Fair Value Gaps (FVG)', value=False)
+    show_zones = sc2.checkbox('Supply & Demand Zones', value=False)
     show_bos = sc3.checkbox('BOS & CHoCH', value=True)
     show_sweeps = sc4.checkbox('Liquidity Sweeps', value=True)
-    smc_limit = sc5.selectbox('Max SMC zones', [4, 6, 10], index=1)
+    smc_limit = sc5.selectbox('Max SMC zones', [4, 6, 10], index=0)
 
-show_patterns = st.toggle('Show chart patterns', value=True)
+show_patterns = st.toggle('Show chart patterns (Geometry overlays)', value=False)
 pattern_frames = st.multiselect('Pattern timeframes (minutes)', [1, 5], default=[5]) if show_patterns else []
 pattern_limit = st.selectbox('Maximum patterns on chart', [3, 5, 10], index=1) if show_patterns else 5
 
 with st.expander('Price action layers'):
-    book_layers = st.multiselect('Chart layers', ['Market cycles', 'Second entries', 'Failed breaks / retests', 'Candlesticks', 'Momentum divergence', 'Trend exhaustion', 'Volume / volatility', 'Measured moves'], default=['Failed breaks / retests', 'Trend exhaustion'])
+    book_layers = st.multiselect('Chart layers', ['Market cycles', 'Second entries', 'Failed breaks / retests', 'Candlesticks', 'Momentum divergence', 'Trend exhaustion', 'Volume / volatility', 'Measured moves'], default=[])
     book_limit = st.selectbox('Maximum price action labels', [3, 5, 10, 20], index=1)
 
 live = st.toggle("Live updates", value=True)
