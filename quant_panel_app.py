@@ -400,7 +400,7 @@ def render_block_hud(fig: go.Figure, block: TradeBlock) -> go.Figure:
         x=0.0, y=1.065,
         text=hud_text,
         showarrow=False,
-        font=dict(size=11.5, color="#f8fafc"),
+        font=dict(size=10.5, color="#f8fafc"),
         bgcolor="rgba(15, 23, 42, 0.90)",
         bordercolor=color,
         borderwidth=1.2,
@@ -898,7 +898,7 @@ def draw_smc(fig: go.Figure, smc: dict, show_fvg: bool, show_zones: bool, show_b
             x=[e['time']], y=[e['price']], mode='markers+text',
             marker=dict(symbol=symbol, size=8, color=color),
             text=[e['type']], textposition='top center' if e['side'] == 1 else 'bottom center',
-            textfont=dict(size=9, color=color), showlegend=False,
+            textfont=dict(size=8, color=color), showlegend=False,
             hovertemplate=f"{e['type']} @ {e['price']:.2f}<extra></extra>"
         ), row=1, col=1)
 
@@ -1065,12 +1065,18 @@ def pattern_overlays(parts, minutes):
 
 
 def draw_patterns(fig, rows, limit):
-    for r in rows[-limit:]:
+    for idx_p, r in enumerate(rows[-limit:]):
         color = '#059669' if r['side'] == 1 else '#dc2626'
-        label = r['name'].replace('_', ' ').title() + f" ({r['minutes']}m) | {r.get('status', 'Forming')}"
+        label = r['name'].replace('_', ' ').title() + f" ({r['minutes']}m) • {r.get('status', 'Forming')}"
         for j, k, y, z in r['lines']:
-            fig.add_trace(go.Scatter(x=[j, k], y=[y, z], mode='lines', line=dict(color=color, width=2, dash='dash'), hovertemplate=label + ' | geometry only<extra></extra>', showlegend=False), row=1, col=1)
-        fig.add_annotation(x=r['anchor'], y=r['price'], text=label, showarrow=True, arrowhead=0, ax=35, ay=-35 if r['side'] == 1 else 35, font=dict(size=10, color=color), bgcolor='rgba(255,255,255,.9)', bordercolor=color, row=1, col=1)
+            fig.add_trace(go.Scatter(x=[j, k], y=[y, z], mode='lines', line=dict(color=color, width=1.6, dash='dash'), hovertemplate=label + ' | geometry only<extra></extra>', showlegend=False), row=1, col=1)
+        step_offset = 24 + (idx_p % 3) * 16
+        fig.add_annotation(
+            x=r['anchor'], y=r['price'], text=label, showarrow=True, arrowhead=0,
+            ax=28, ay=-step_offset if r['side'] == 1 else step_offset,
+            font=dict(size=8.5, color=color), bgcolor='rgba(255,255,255,.88)',
+            bordercolor=color, borderpad=2, row=1, col=1
+        )
 
 
 def book_observations(parts):
@@ -1174,7 +1180,7 @@ def draw_book(fig, rows, limit):
     for r in rows[-limit:]:
         color = '#16836c' if r['side'] == 1 else '#dc2626' if r['side'] == -1 else '#64748b'
         fig.add_trace(go.Scatter(x=[r['anchor']], y=[r['price']], mode='markers', marker=dict(size=8, color=color, symbol='circle-open'), text=[r['name']], hovertemplate='%{text}<extra></extra>', showlegend=False), row=1, col=1)
-        fig.add_annotation(x=r['anchor'], y=r['price'], text=r['name'], showarrow=True, arrowhead=0, ax=0, ay=-25 if r['side'] >= 0 else 25, font=dict(size=10, color=color), row=1, col=1)
+        fig.add_annotation(x=r['anchor'], y=r['price'], text=r['name'], showarrow=True, arrowhead=0, ax=0, ay=-25 if r['side'] >= 0 else 25, font=dict(size=8, color=color), bgcolor='rgba(255,255,255,0.75)', row=1, col=1)
         if r['level'] is not None:
             fig.add_trace(go.Scatter(x=[r['anchor'], r['anchor'] + pd.Timedelta(minutes=5)], y=[r['level']] * 2, mode='lines', line=dict(color=color, dash='dot'), showlegend=False), row=1, col=1)
 
@@ -1197,7 +1203,7 @@ def render_symbol(symbol):
     bias_15m = htf_bias(day)
     rsi_val = float(last.RSI14) if 'RSI14' in x.columns and np.isfinite(last.RSI14) else 50.0
     rsi_min30 = float(last.RSI30_Min) if 'RSI30_Min' in x.columns and np.isfinite(last.RSI30_Min) else rsi_val
-    cardwell_regime = "BULL RANGE (>=40)" if rsi_min30 >= 40.0 else ("BEAR RANGE (<=60)" if (float(last.RSI30_Max) if 'RSI30_Max' in x.columns and np.isfinite(last.RSI30_Max) else 50.0) <= 60.0 else "CHOP / SHIFT")
+    cardwell_regime = "BULL (>=40)" if rsi_min30 >= 40.0 else ("BEAR (<=60)" if (float(last.RSI30_Max) if 'RSI30_Max' in x.columns and np.isfinite(last.RSI30_Max) else 50.0) <= 60.0 else "CHOP")
     front_side_now = "FRONT-SIDE (Longs OK)" if (last.Close > last.EMA20 and last.Close > last.VWAP and last.EMA9 > last.EMA20) else "BACK-SIDE (Sit Out)"
 
     a, b, c, d, e = st.columns(5)
@@ -1514,11 +1520,18 @@ st.set_page_config(page_title="Stock Market Structure V38 (Hybrid Scalping)", la
 st.markdown(
     """
     <style>
+    h1 {
+        font-size: 1.55rem !important;
+        padding-bottom: 0.25rem !important;
+    }
     [data-testid="stMetricValue"] {
-        font-size: 1.35rem;
+        font-size: 1.05rem !important;
+        line-height: 1.25 !important;
+        white-space: normal !important;
+        overflow-wrap: break-word !important;
     }
     [data-testid="stMetricLabel"] {
-        font-size: 0.85rem;
+        font-size: 0.78rem !important;
     }
     </style>
     """,
