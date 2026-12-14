@@ -698,50 +698,71 @@ def wsc_smart_money_setups(parts: list[pd.DataFrame], rr_target: float = 2.0,
     return pd.DataFrame(rows)
                         
 def bear_breakdown_setups(parts: list[pd.DataFrame], rr_target: float = 2.0,
-                          avoid_midday: bool = True, cooldown: int = 5) -> pd.DataFrame:
-    """Bearish 1m continuation: Close < VWAP & EMA20, EMA9 < EMA20, bounce + breakdown below prior bar low."""
+                          min_rvol: float = 1.5, avoid_midday: bool = True,
+                          use_cardwell_rsi: bool = True, use_downs_trail: bool = True,
+                          cooldown: int = 4) -> pd.DataFrame:
+    """Hybrid V38 Cardwell Bear-Regime Short Engine (Red Triangle ▼):
+    Back-side / Bearish trend (Close < EMA20 & VWAP, EMA9 < EMA20, MACD hist < 0)
+    + RVOL20 & Midday filter + Cardwell RSI Bear Range Gate (trailing 30m RSI14 <= 60)
+    + Ed Downs ATR Eighths Trailing Stop Ratchet.
+    """
     rows = []
     for x in parts:
-        if len(x) < 25:
+        if len(x) < 30:
             continue
-        o, h, l, c, e9, e20, vw = [
-            x[k].to_numpy() for k in ['Open', 'High', 'Low', 'Close', 'EMA9', 'EMA20', 'VWAP']
+        o, h, l, c, e9, e20, vw, rvol = [
+            x[k].to_numpy() for k in ['Open', 'High', 'Low', 'Close', 'EMA9', 'EMA20', 'VWAP', 'RVOL20']
         ]
+        rsi_max = x['RSI30_Max'].to_numpy() if 'RSI30_Max' in x.columns else np.full(len(x), 50.0)
+        rsi_now = x['RSI14'].to_numpy() if 'RSI14' in x.columns else np.full(len(x), 45.0)
+        mac = x.EMA9 - x.EMA20
+        hist = (mac - mac.ewm(span=9, adjust=False).mean()).to_numpy()
         idx = x.index
         atr = pd.Series(
             np.maximum(h - l, np.maximum(abs(h - np.r_[c[0], c[:-1]]), abs(l - np.r_[c[0], c[:-1]])))
         ).rolling(14).mean().to_numpy()
 
         last_sig = -999
-        for i in range(20, len(x)):
+        for i in range(25, len(x)):
             if i - last_sig < cooldown:
                 continue
             mins = idx[i].hour * 60 + idx[i].minute
             if avoid_midday and (690 <= mins < 900):
                 continue
             a = atr[i]
-            if not np.isfinite(a) or a <= 0:
+            rv = float(rvol[i]) if np.isfinite(rvol[i]) else 0.0
+            if not np.isfinite(a) or a <= 0 or rv < min_rvol:
                 continue
-
-            # Bearish trend alignment (no RVOL spike required)
-            if not (c[i] < vw[i] and c[i] < e20[i] and e9[i] < e20[i]):
+            if not (c[i] < vw[i] and c[i] < e20[i] and e9[i] < e20[i] and hist[i] < 0):
                 continue
+            if use_cardwell_rsi:
+                rmax = rsi_max[i] if np.isfinite(rsi_max[i]) else 50.0
+                if rmax > 60.0:
+                    continue
 
             bounce = (c[i - 1] >= o[i - 1]) or (l[i - 1] > l[i - 2])
             breakdown = (c[i] < l[i - 1]) and (c[i] < o[i])
             if bounce and breakdown:
                 last_sig = i
                 entry = float(c[i])
-                stop = entry + a
-                target = entry - rr_target * a
-                status, _, _ = _evaluate_outcome(h, l, i, -1, stop, target, trail_eighths=False)
+                stop_dist = min(0.15, a) if entry < 20.0 else a
+                stop = entry + stop_dist
+                eff_rr = max(rr_target, 3.0) if use_downs_trail else rr_target
+                target = entry - eff_rr * stop_dist
+                status, trail_stop, _ = _evaluate_outcome(
+                    h, l, i, -1, stop, target, trail_eighths=use_downs_trail
+                )
+                r_now_val = round(float(rsi_now[i]), 1) if np.isfinite(rsi_now[i]) else 50.0
                 rows.append({
                     'Time ET': idx[i] + pd.Timedelta(minutes=1),
                     'anchor': idx[i],
-                    'Pattern': '1m Bear Breakdown',
+                    'Pattern': 'Hybrid V38 Bear Breakdown' if use_cardwell_rsi else '1m Bear Breakdown',
+                    'RVOL': round(rv, 2),
+                    'RSI14': r_now_val,
                     'Entry': round(entry, 2),
                     'Stop': round(stop, 2),
-                    f'Target ({rr_target:.1f}R)': round(target, 2),
+                    'Trail Stop': round(trail_stop, 2),
+                    f'Target ({eff_rr:.1f}R)': round(target, 2),
                     'Status': status,
                 })
     return pd.DataFrame(rows)
@@ -1299,14 +1320,21 @@ def render_symbol(symbol):
 
     bear_df = pd.DataFrame()
     if show_bear_scalps:
-        bear_df = bear_breakdown_setups(parts, rr_target=rr_target, avoid_midday=avoid_midday)
+        bear_df = bear_breakdown_setups(
+            parts,
+            rr_target=rr_target,
+            min_rvol=min_rvol,
+            avoid_midday=avoid_midday,
+            use_cardwell_rsi=use_cardwell_rsi,
+            use_downs_trail=use_downs_trail,
+        )
         if hide_stopped_setups and not bear_df.empty:
             bear_df = bear_df[bear_df['Status'] != 'Stopped Out']
         if not bear_df.empty:
             fig.add_trace(go.Scatter(
                 x=bear_df['anchor'], y=bear_df['Entry'], mode='markers',
-                marker=dict(symbol='triangle-down', size=11, color='#ef4444', line=dict(color='#7f1d1d', width=1)),
-                text=bear_df['Pattern'] + ' (' + bear_df['Status'] + ')',
+                marker=dict(symbol='triangle-down', size=12, color='#ef4444', line=dict(color='#7f1d1d', width=1)),
+                text=bear_df['Pattern'] + ' (' + bear_df['Status'] + ') | RVOL ' + bear_df['RVOL'].astype(str) + ' | RSI ' + bear_df['RSI14'].astype(str),
                 hovertemplate='%{text} @ %{y:.2f}<extra></extra>', showlegend=False
             ), row=1, col=1)
 
@@ -1330,6 +1358,14 @@ def render_symbol(symbol):
             line_width=0, layer='below', row=1, col=1
         )
 
+    if not bear_df.empty:
+        latest_bear = bear_df['anchor'].iloc[-1]
+        fig.add_vrect(
+            x0=latest_bear, x1=x.index[-1],
+            fillcolor='rgba(239, 68, 68, 0.10)',  # Soft red tint
+            line_width=0, layer='below', row=1, col=1
+        )
+
     guard = MultiTickerGuardrail("block_states.json")
     default_1r_dollars = round(account_size * (risk_pct / 100.0), 2)
     active_block = guard.get_or_create_block(
@@ -1341,7 +1377,7 @@ def render_symbol(symbol):
         render_block_hud(fig, active_block)
 
     st.plotly_chart(fig, use_container_width=True, key=f'chart_{symbol}', config={'scrollZoom': True, 'displaylogo': False})
-    st.caption('EMA9: amber | EMA20: blue | VWAP: purple | ▲ Green Triangle: Hybrid V38 Micro Pullback (Cardwell RSI + Downs ATR Trail) | ◆ Cyan Diamond: WSC Smart Money Flow (PM) | ★ Gold Star: SMC+RVOL')
+    st.caption('EMA9: amber | EMA20: blue | VWAP: purple | ▲ Green: Hybrid Bull Pullback | ▼ Red: Hybrid Bear Breakdown | ◆ Cyan: WSC Flow (PM) | ★ Gold: SMC+RVOL')
 
     # 20-Trade Mechanical Block & Execution Adherence Module
     with st.expander(
@@ -1364,7 +1400,7 @@ def render_symbol(symbol):
             latest_sig_row = wsc_df.iloc[-1]
         elif active_setup_name == "SMC_RVOL_GoldStar" and not setups_df.empty:
             latest_sig_row = setups_df.iloc[-1]
-        elif active_setup_name == "1m_Bear_Breakdown" and not bear_df.empty:
+        elif active_setup_name == "Hybrid_V38_Bear_Breakdown" and not bear_df.empty:
             latest_sig_row = bear_df.iloc[-1]
 
         has_valid_sig = latest_sig_row is not None and str(latest_sig_row.get("Status", "")) == "Open"
@@ -1470,6 +1506,15 @@ def render_symbol(symbol):
             scols = ['Time ET', 'Pattern', 'RVOL', 'RSI14', 'Entry', 'Stop', 'Trail Stop', f'Target ({eff_rr:.1f}R)', 'Status']
             st.dataframe(scalps_df[scols].tail(10).iloc[::-1], hide_index=True, use_container_width=True)
 
+    if show_bear_scalps:
+        st.subheader('Hybrid V38 1-Minute Bear Breakdowns (Cardwell Bear RSI <= 60 + Downs ATR Eighths Trail)')
+        if bear_df.empty:
+            st.write(f'No active/valid Hybrid V38 bear breakdowns (RVOL >= {min_rvol:.1f}, RSI <= 60).')
+        else:
+            eff_rr = max(rr_target, 3.0) if use_downs_trail else rr_target
+            bcols = ['Time ET', 'Pattern', 'RVOL', 'RSI14', 'Entry', 'Stop', 'Trail Stop', f'Target ({eff_rr:.1f}R)', 'Status']
+            st.dataframe(bear_df[bcols].tail(10).iloc[::-1], hide_index=True, use_container_width=True)
+
     if show_wsc_flow:
         st.subheader('WSC Smart Money Flow Setups (Late-Day 14:30–15:45 ET Institutional Continuation)')
         if wsc_df.empty:
@@ -1547,7 +1592,7 @@ if not valid_symbol:
 with st.expander('V38 Hybrid Scalping & Book-Validated Entry Filters', expanded=True):
     fc1, fc2, fc3, fc4 = st.columns(4)
     show_scalps = fc1.checkbox("Hybrid V38 Micro Pullback (▲)", value=True)
-    use_cardwell_rsi = fc2.checkbox("Cardwell RSI Regime Gate (>=40)", value=True, help="Hayden/Cardwell: requires trailing 30-bar RSI(14) >= 40 bull range")
+    use_cardwell_rsi = fc2.checkbox("Cardwell RSI Regime Gate", value=True, help="Hayden/Cardwell: requires 30-bar RSI(14) >= 40 for Longs and <= 60 for Shorts")
     use_downs_trail = fc3.checkbox("Ed Downs ATR Eighths Trail", value=True, help="Ratchets stop in 0.25R increments after +0.75R up to 3.0R")
     show_wsc_flow = fc4.checkbox("WSC Smart Money Flow (PM ◆)", value=True, help="Late-day 14:30-15:45 ET institutional flow vs opening 30m retail move")
 
@@ -1556,14 +1601,14 @@ with st.expander('V38 Hybrid Scalping & Book-Validated Entry Filters', expanded=
     avoid_midday = fc6.checkbox("Avoid Midday Chop (11:30–15:00 ET)", value=True)
     show_psych_levels = fc7.checkbox("Half/Whole $ Levels", value=True)
     hide_stopped_setups = fc8.checkbox("Hide Stopped-Out Setups", value=True)
-    show_bear_scalps = st.checkbox("Show Unfiltered 1m Bear Breakdowns (▼) — Optional", value=False)
+    show_bear_scalps = st.checkbox("Hybrid V38 Bear Breakdowns (▼ — Cardwell RSI <= 60 + RVOL)", value=True)
 
 with st.expander('Mechanical Risk & Position Sizing & 20-Trade Block', expanded=False):
     rc1, rc2, rc3, rc4, rc5, rc6 = st.columns(6)
     account_size = rc1.number_input("Account Size ($)", min_value=1000.0, value=100000.0, step=5000.0)
     risk_pct = rc2.number_input("Risk per Trade (%)", min_value=0.1, max_value=5.0, value=1.0, step=0.25)
     rr_target = rc3.selectbox("Target R:R Ratio", [2.0, 3.0, 4.0], index=0)
-    active_setup_name = rc4.selectbox("Tracked Block Setup", ["Hybrid_V38_Micro_Pullback", "WSC_Smart_Money_PM", "SMC_RVOL_GoldStar", "1m_Bear_Breakdown"], index=0)
+    active_setup_name = rc4.selectbox("Tracked Block Setup", ["Hybrid_V38_Micro_Pullback", "Hybrid_V38_Bear_Breakdown", "WSC_Smart_Money_PM", "SMC_RVOL_GoldStar"], index=0)
     max_daily_loss_r = rc5.number_input("Daily Tail Cap (R)", min_value=2.0, max_value=15.0, value=5.0, step=0.5)
     show_block_hud = rc6.checkbox("Show Block HUD", value=True)
 
